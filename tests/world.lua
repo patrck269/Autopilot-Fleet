@@ -34,6 +34,12 @@ W.DEFAULTS = {
   downstream = { lift = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" } },
   v_side = 0,           -- starting sideways drift, m/s (+ = starboard)
   v_fwd = 0,            -- starting forward speed, m/s
+  thrust_delay = 0,     -- ticks before a rear thrust write reaches the props (in game about 8)
+  rcs_delay = 0,        -- the same for the RCS (not measured)
+  push_x = 0,           -- steady world-frame push on the hull, m/s^2 (a slight tilt of the lift, say)
+  push_z = 0,
+  gust = 0,             -- +- m/s^2 random push each tick, independent per axis
+  turn_slide = 0,       -- m/s^2 sideways (to starboard) per unit of right-turn RCS force: a turn pair that also slides the hull
 }
 
 -- Diagonal RCS partners: one corner pulling alone strafes instead of turning.
@@ -81,7 +87,7 @@ function W.new(controllers, opts, gravity)
     rpm = {}, cmd = {}, flick = {}, peak = {}, writes = 0,
     devices = {},
     over = false, toggles = 0, destroyed = {},
-    ticks = 0, lonely = 0, lonely_run = 0, lonely_max = 0, -- RCS corner pulling without its diagonal partner
+    queue = {}, ticks = 0, lonely = 0, lonely_run = 0, lonely_max = 0, -- RCS corner pulling without its diagonal partner
   }
   do
     local a = w.psi * RAD
@@ -90,6 +96,7 @@ function W.new(controllers, opts, gravity)
   end
   local k_lift = gravity / (sea * p.hover_rpm_sea ^ 2)
   local k_thrust = p.thrust_full / (sea * 1500 ^ 2)
+  local rcs_cap = controllers.bow_stbd and controllers.bow_stbd.cap or 2000
   local group = { lift = "lift", thrust = "thrust" }
 
   -- Create flicker: a block whose score passes 128 is destroyed.
@@ -100,7 +107,7 @@ function W.new(controllers, opts, gravity)
   end
 
   for id, c in pairs(controllers) do
-    w.rpm[id] = opts.rpm and opts.rpm[id] or 0
+    w.rpm[id] = opts.rpm and opts.rpm[id] or (id == "lift" and opts.lift) or 0
     w.cmd[id] = w.rpm[id]
     w.flick[id] = 0
     w.peak[id] = 0
@@ -126,6 +133,8 @@ function W.new(controllers, opts, gravity)
           w.sync_overstress()
         end
         w.cmd[id] = v
+        local delay = id == "thrust" and p.thrust_delay or (id ~= "lift" and p.rcs_delay or 0)
+        w.queue[#w.queue + 1] = { at = w.ticks + delay, id = id, v = v }
         w.writes = w.writes + 1
       end,
       getTargetSpeed = function() return w.cmd[id] end,
@@ -174,9 +183,19 @@ function W.new(controllers, opts, gravity)
   w.aero = { getAirDensity = function(y) return W.rho(y or w.y) end }
 
   -- Advance the hull by dt seconds (one game tick is 0.05).
+  local target = {}
+  for id in pairs(controllers) do target[id] = w.cmd[id] end
   function w.step(dt)
+    -- w.frozen: the ship's chunk is not ticking (nothing moves; controllers still take writes).
+    if w.frozen then return end
     local rho = W.rho(w.y)
-    for id, v in pairs(w.cmd) do
+    -- Writes reach the props thrust_delay or rcs_delay ticks later.
+    local keep = {}
+    for _, q in ipairs(w.queue) do
+      if q.at <= w.ticks then target[q.id] = q.v else keep[#keep + 1] = q end
+    end
+    w.queue = keep
+    for id, v in pairs(target) do
       -- PropellerBearingBlockEntity.tick: omega += clamp((target - omega) / 2, +-32 RPM)
       w.rpm[id] = w.rpm[id] + math.max(-p.prop_slew, math.min(p.prop_slew, (v - w.rpm[id]) / 2))
       w.flick[id] = math.max(0, w.flick[id] - 1)
@@ -207,7 +226,9 @@ function W.new(controllers, opts, gravity)
     local function at(position) return f(p.at and p.at[position] or position) * rc end
     local bs, bp = at("bow_stbd"), at("bow_port")
     local ss, sp = at("stern_stbd"), at("stern_port")
-    local a_side = p.rcs_accel * (bs + ss - bp - sp) * rho / sea
+    -- Right-turn force as the autopilot counts it (normalised to the RCS cap).
+    local u_turn = ((bs + sp) - (bp + ss)) * 2500 * 2500 / (2 * rcs_cap * rcs_cap)
+    local a_side = (p.rcs_accel * (bs + ss - bp - sp) + p.turn_slide * u_turn) * rho / sea
     local yaw_acc = p.yaw_accel * ((bs - bp) - (ss - sp)) * rho / sea
       - p.yaw_damp * w.r + p.misalign * a_thr
 
@@ -217,8 +238,10 @@ function W.new(controllers, opts, gravity)
     local vs = w.vx * rx + w.vz * rz
     local af = a_thr - p.drag1 * vf - p.drag2 * vf * math.abs(vf)
     local as = a_side - p.side_drag * vs
-    w.vx = w.vx + (af * fx + as * rx) * dt
-    w.vz = w.vz + (af * fz + as * rz) * dt
+    local gx = p.push_x + (p.gust > 0 and (math.random() * 2 - 1) * p.gust or 0)
+    local gz = p.push_z + (p.gust > 0 and (math.random() * 2 - 1) * p.gust or 0)
+    w.vx = w.vx + (af * fx + as * rx + gx) * dt
+    w.vz = w.vz + (af * fz + as * rz + gz) * dt
     w.vy = w.vy + a_lift * dt
     w.x = w.x + w.vx * dt
     w.z = w.z + w.vz * dt

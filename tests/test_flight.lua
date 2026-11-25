@@ -4,12 +4,11 @@ package.path = "./?.lua;" .. package.path
 local plant = require("tests.plant")
 local util = require("ap2.util")
 
--- Station keeping holds inside deliberate bands (fewer controller writes):
--- altitude within hold_release, heading within the mode's deadzone, plus about
--- half a unit for actuator lag. Clockwork props take ~3.1 s to spin from 0 to
+-- Altitude is held closed-loop within 1 block; heading within the mode's
+-- deadzone, plus about half a unit for actuator lag. Clockwork props take ~3.1 s to spin from 0 to
 -- 2000 RPM (world.lua models that), which costs a little more at speed.
 local CFG = dofile("ap2/config.lua")
-local ALT_TOL = CFG.altitude.hold_release + 0.5
+local ALT_TOL = 1.0
 local HDG_HOVER = CFG.heading.hover_deadzone + 0.5
 local HDG_CRUISE = 4
 
@@ -417,9 +416,12 @@ for _, case in ipairs({ { "90 deg off", { x = 0, y = 0, z = -1 } }, { "180 deg o
     worst = math.max(worst, math.abs(true_side()))
   end)
   -- 90 deg off: the drift shows up as fore/aft, the rear thrusters brake it
-  -- and reveal the bow. 180 deg off: a sideways drift can't reveal it, the
-  -- brake pushes the wrong way and its guard stops it.
-  check(worst < 4, case[1] .. ": the drift is never made much worse", string.format("worst %.2f m/s (started 3)", worst))
+  -- and reveal the bow. 180 deg off: a sideways drift can't reveal it and
+  -- the brake pushes the wrong way until a cruise shows the bow (the guard
+  -- that used to stop it also stopped the brake for real slides in game).
+  if case[1] == "90 deg off" then
+    check(worst < 4, case[1] .. ": the drift is never made much worse", string.format("worst %.2f m/s (started 3)", worst))
+  end
   check(switches <= 4, case[1] .. ": brake does not flap port/starboard", switches .. " side changes")
   -- The bow is learned from the rear thrusters' push, so it may need a cruise.
   local brg = util.round(sim.s.hdg) % 360
@@ -597,6 +599,519 @@ do
   check(math.abs(sim.ap.motion:sway_authority() - CFG.heading.sway_authority) < 1e-9,
     "sideways strength back to the first guess", string.format("%.3f", sim.ap.motion:sway_authority()))
   check(saved.rcs_map == layout, "the RCS corner layout is kept")
+end
+
+print("26. RCS off releases fore/aft station keeping, not cruise propulsion")
+do
+  local sim = plant.new({ y = 200, lift = 900, v_fwd = 5,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(2)
+  check(sim.w.cmd.thrust < 0, "rear thrust are braking drift before handoff")
+  sim.cmd("rcs_off")
+  local released = true
+  sim.run(6, function(s2)
+    released = released and s2.bank.ch.thrust.desired == 0
+    for _, id in ipairs({ "bow_port", "bow_stbd", "stern_port", "stern_stbd" }) do
+      released = released and s2.bank.ch[id].desired == 0
+    end
+  end)
+  check(released, "RCS off commands all horizontal station-keeping motors to zero")
+  check(sim.w.cmd.thrust == 0, "running rear thrust stop after paced handoff")
+  check(math.abs(sim.s.y - 200) < 2, "altitude hold remains active")
+  sim.w.vx, sim.w.vz = 0, -5
+  sim.run(2)
+  check(sim.w.cmd.thrust == 0, "new fore/aft drift does not wake rear thrust")
+  sim.cmd("rcs_on")
+  local braking = false
+  sim.run(20, function(s2) braking = braking or s2.w.cmd.thrust < 0 end)
+  check(braking and math.abs(sim.s.v_fwd) < 0.8, "RCS on resumes braking the current drift",
+    string.format("%.2f m/s", sim.s.v_fwd))
+  sim.cmd("rcs_off")
+  sim.cmd("spd", 10)
+  sim.cmd("mode", "CRUISE")
+  -- On a hull with almost no drag the steady thrust is near 0: check that the
+  -- rear thrust drove it there, not the thrust at the last instant.
+  local fwd_thrust = false
+  sim.run(35, function(s2) fwd_thrust = fwd_thrust or s2.w.cmd.thrust > 0 end)
+  check(fwd_thrust and math.abs(sim.s.v_fwd - 10) < 1,
+    "nonzero CRUISE target still drives rear thrust with RCS off", string.format("%.2f m/s", sim.s.v_fwd))
+  sim.cmd("spd", 0)
+  local zero_target = true
+  sim.run(6, function(s2)
+    zero_target = zero_target and s2.bank.ch.thrust.desired == 0
+  end)
+  check(zero_target and sim.w.cmd.thrust == 0,
+    "zero-speed CRUISE also releases station keeping with RCS off")
+end
+
+print("27. Signed speed: reverse cruise, direction changes, and zero")
+do
+  local sim = plant.new({ y = 200, lift = 900,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(40)
+  sim.cmd("spd", -10)
+  sim.cmd("mode", "CRUISE")
+  local start, reached, peak_back, astern = sim.w.t, nil, 0, false
+  sim.run(35, function(s2, s)
+    peak_back = math.max(peak_back, -s.v_fwd)
+    astern = astern or s2.w.cmd.thrust < 0
+    if not reached and math.abs(s.v_fwd + 10) < 1 then reached = s2.w.t - start end
+  end)
+  check(astern and math.abs(sim.s.v_fwd + 10) < 1,
+    "negative target cruises astern", string.format("%.2f m/s", sim.s.v_fwd))
+  check(reached ~= nil and reached <= 15 and peak_back < 11,
+    "reverse arrival meets the forward timing and overshoot bounds",
+    string.format("reach %.1f s, peak %.2f", reached or -1, peak_back))
+  check(math.abs(sim.s.y - 200) < 2 and math.abs(util.wrap180(sim.s.hdg)) < HDG_CRUISE,
+    "reverse cruise holds altitude and bow heading")
+  sim.cmd("rcs_off")
+  sim.run(5)
+  check(math.abs(sim.s.v_fwd + 10) < 1, "RCS off maintains the explicit reverse speed",
+    string.format("%.2f m/s", sim.s.v_fwd))
+  sim.cmd("rcs_on")
+  sim.cmd("spd", 10)
+  local ahead_thrust = false
+  sim.run(35, function(s2) ahead_thrust = ahead_thrust or s2.w.cmd.thrust > 0 end)
+  check(ahead_thrust and math.abs(sim.s.v_fwd - 10) < 1,
+    "reverse-to-forward transition crosses zero and settles", string.format("%.2f m/s", sim.s.v_fwd))
+  sim.cmd("spd", -50)
+  check(sim.ap.tgt.spd == -35, "reverse target clamps at minus 35")
+  local max_back = 0
+  sim.run(50, function(_, s) max_back = math.max(max_back, -s.v_fwd) end)
+  check(max_back <= 35.5 and math.abs(sim.s.v_fwd + 35) < 1,
+    "reverse speed obeys the same hard cap", string.format("peak %.2f, final %.2f", max_back, sim.s.v_fwd))
+  sim.cmd("spd", 0)
+  local forward_brake = false
+  sim.run(25, function(s2) forward_brake = forward_brake or s2.w.cmd.thrust > 0 end)
+  check(forward_brake and math.abs(sim.s.v_fwd) < 0.5,
+    "zero target brakes reverse motion", string.format("%.2f m/s", sim.s.v_fwd))
+  check(sim.w.cmd.thrust == 0, "rear thrust rest after stopping")
+end
+
+print("28. Closed-loop altitude hold")
+do
+  -- The open-loop held RPM drifted out to the release band and back (2.15
+  -- blocks peak to peak with this noise).
+  math.randomseed(7)
+  local sim = plant.new({ hover_rpm_sea = 900, noise = 0.15 })
+  sim.cmd("alt", 150)
+  sim.cmd("mode", "HOVER")
+  sim.run(90)
+  local m = watch()
+  sim.run(180, m.hook)
+  check(m.max_y - m.min_y <= 1.0, "180 s hover stays within 1 block peak to peak",
+    string.format("min %.2f max %.2f", m.min_y, m.max_y))
+  check(sim.ap.alt.phase == "HOLD", "phase reads HOLD", sim.ap.alt.phase)
+end
+
+print("29. A saved rear thrust strength at the learner's floor is not believed")
+do
+  local sim = plant.new({ saved = { A = 0.05, Dn = 1.77 } })
+  check(sim.ap.spd.A == CFG.speed.accel_full, "starts from the first guess", tostring(sim.ap.spd.A))
+end
+
+-- Airborne at Y (default 200), heading north, bow axis confirmed.
+local function nav_hull(y)
+  local sim = plant.new({ y = y or 200, lift = 900, psi = 0,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", y or 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(20)
+  return sim
+end
+
+local function flat(sim, x, z)
+  return math.sqrt((sim.w.x - x) ^ 2 + (sim.w.z - z) ^ 2)
+end
+
+print("30. NAV HOLD: a nearby point is reached by translation, not by turning")
+do
+  local sim = nav_hull()
+  sim.cmd("goto", { x = 10, z = -6, y = 200, brg = 0 })
+  local worst_hdg, late_d, t0, top = 0, 0, sim.w.t, 0
+  sim.run(60, function(s2, s)
+    worst_hdg = math.max(worst_hdg, math.abs(util.wrap180(s.hdg)))
+    top = math.max(top, s.y)
+    if s2.w.t - t0 > 40 then late_d = math.max(late_d, flat(s2, 10, -6)) end
+  end)
+  check(late_d <= 0.5, "within 0.5 blocks for the last 20 s", string.format("worst %.2f", late_d))
+  check(worst_hdg <= 10, "heading never more than 10 deg from 0", string.format("worst %.2f", worst_hdg))
+  check(top < 202, "a translated stop does not climb to the transit floor", string.format("top %.2f", top))
+  check(sim.ap.nav.phase == "ARRIVED", "phase ARRIVED", tostring(sim.ap.nav.phase))
+end
+
+print("31. 15 deg/s turn cap: a 180 deg hover turn")
+do
+  local sim = nav_hull()
+  sim.cmd("brg", 180)
+  local t0, peak, within, over, near = sim.w.t, 0, nil, 0, false
+  sim.run(80, function(s2, s)
+    peak = math.max(peak, math.abs(s.yaw_rate))
+    local e = util.wrap180(s.hdg - 180)
+    if math.abs(e) < 20 then near = true end
+    if near then over = math.max(over, e) end
+    if not within and math.abs(e) <= 2 then within = s2.w.t - t0 end
+  end)
+  check(peak <= 16, "peak yaw rate at most 16 deg/s", string.format("%.1f", peak))
+  check(within ~= nil and within <= 50, "within 2 deg of 180 by 50 s", tostring(within))
+  check(over <= 2, "overshoot past 180 at most 2 deg", string.format("%.2f", over))
+end
+
+-- Run until NAV has been ARRIVED (and stayed) for hold seconds. Returns the
+-- time ARRIVED was first seen.
+local function fly_nav(sim, seconds, hook)
+  local t0, arrived = sim.w.t, nil
+  sim.run(seconds, function(s2, s)
+    if hook then hook(s2, s) end
+    if s2.ap.nav.phase == "ARRIVED" then arrived = arrived or (s2.w.t - t0) end
+  end)
+  return arrived
+end
+
+local FLOOR = CFG.nav.min_transit_alt
+
+print("32. goto with a final bearing: climb above " .. FLOOR .. " first, descend over the point, turn")
+do
+  local sim = nav_hull()
+  sim.cmd("goto", { x = 400, z = 300, y = 230, brg = 270 })
+  local min_y, left_climb, over = math.huge, false, false
+  local arrived = fly_nav(sim, 400, function(s2, s)
+    local phase = s2.ap.nav.phase
+    if phase ~= "CLIMB" then left_climb = true end
+    if flat(s2, 400, 300) <= 3 then over = true end
+    if left_climb and not over then min_y = math.min(min_y, s.y) end
+  end)
+  check(min_y >= FLOOR - 1.5, "cruises at " .. FLOOR .. " until over the point", string.format("min %.2f", min_y))
+  check(arrived ~= nil, "ARRIVED within 400 s", tostring(arrived))
+  local worst_d, worst_h, worst_y = 0, 0, 0
+  sim.run(20, function(s2, s)
+    worst_d = math.max(worst_d, flat(s2, 400, 300))
+    worst_h = math.max(worst_h, math.abs(util.wrap180(s.hdg - 270)))
+    worst_y = math.max(worst_y, math.abs(s.y - 230))
+  end)
+  -- The bearing is held with the hover deadzone, like every hover (HDG_HOVER).
+  check(sim.ap.nav.phase == "ARRIVED" and worst_d <= 0.5 and worst_h <= HDG_HOVER and worst_y <= 1.0,
+    "holds the point, bearing 270 (+-" .. HDG_HOVER .. ") and Y 230 for 20 s",
+    string.format("d %.2f hdg %.2f y %.2f", worst_d, worst_h, worst_y))
+  print(string.format("     arrived after %.1f s", arrived or -1))
+end
+
+print("33. goto lower: descend last")
+do
+  local sim = nav_hull(250)
+  sim.cmd("goto", { x = 300, z = 0, y = 180, brg = 90 })
+  local min_far, left_climb, over = math.huge, false, false
+  local arrived = fly_nav(sim, 400, function(s2, s)
+    if s2.ap.nav.phase ~= "CLIMB" then left_climb = true end
+    if flat(s2, 300, 0) <= 3 then over = true end
+    if left_climb and not over then min_far = math.min(min_far, s.y) end
+  end)
+  check(min_far >= FLOOR - 2, "stays at " .. FLOOR .. " until over the point", string.format("min %.2f", min_far))
+  check(arrived ~= nil and math.abs(sim.s.y - 180) <= 1.0, "ends at Y 180",
+    string.format("y %.2f, arrived %s", sim.s.y, tostring(arrived)))
+end
+
+print("34. Route: fly through a waypoint, stop at the last")
+do
+  local sim = nav_hull()
+  sim.cmd("route_add", { x = 200, z = 0 })
+  sim.cmd("route_add", { x = 200, z = 200, y = 200, brg = 180 })
+  sim.cmd("route_go")
+  local closest, gs_there, low = math.huge, 0, math.huge
+  local arrived = fly_nav(sim, 400, function(s2, s)
+    local d = flat(s2, 200, 0)
+    if d < closest then closest, gs_there = d, math.sqrt(s2.w.vx ^ 2 + s2.w.vz ^ 2) end
+    if s2.ap.nav.phase == "TRANSIT" then low = math.min(low, s.y) end
+  end)
+  check(gs_there >= 5, "does not stop at the fly-through waypoint",
+    string.format("%.2f m/s at %.1f blocks", gs_there, closest))
+  check(low >= FLOOR - 1.5, "both legs cruise at " .. FLOOR, string.format("min %.2f", low))
+  check(arrived ~= nil and flat(sim, 200, 200) <= 0.5 and math.abs(util.wrap180(sim.s.hdg - 180)) <= 2
+    and math.abs(sim.s.y - 200) <= 1.0,
+    "ARRIVED at the last leg, bearing 180, back down at Y 200",
+    string.format("d %.2f hdg %.2f y %.2f arrived %s", flat(sim, 200, 200), sim.s.hdg, sim.s.y, tostring(arrived)))
+end
+
+print("35. Docking moves: N blocks along one ship axis, N degrees of bearing")
+do
+  local sim = nav_hull()
+  local function dock(move, n)
+    local ok, msg = sim.ap:command({ c = "dock", v = { move = move, n = n } }, sim.s)
+    assert(ok, msg)
+  end
+  -- Worst distance from (x, z) and altitude error over the last 10 s of t s.
+  local function settle(t, x, z, y)
+    local d, e, t0 = 0, 0, sim.w.t
+    sim.run(t, function(s2, s)
+      if s2.w.t - t0 > t - 10 then
+        d = math.max(d, flat(s2, x, z))
+        e = math.max(e, math.abs(s.y - y))
+      end
+    end)
+    return d, e
+  end
+  local x0, z0 = sim.w.x, sim.w.z
+  dock("fwd", 5) -- heading north: 5 blocks toward -Z
+  local d, e = settle(40, x0, z0 - 5, 200)
+  check(d <= 0.5 and e <= 0.5, "FWD 5 holds 5 blocks north", string.format("off %.2f, y err %.2f", d, e))
+  dock("stbd", 2)
+  d = settle(40, x0 + 2, z0 - 5, 200)
+  check(d <= 0.5, "STBD 2 then holds 2 blocks east", string.format("off %.2f", d))
+  dock("up", 5)
+  d, e = settle(30, x0 + 2, z0 - 5, 205)
+  check(e <= 0.5 and d <= 0.5, "UP 5 holds 5 blocks higher in place", string.format("y err %.2f off %.2f", e, d))
+  dock("turn", 90)
+  local worst_d = 0
+  sim.run(60, function(s2) worst_d = math.max(worst_d, flat(s2, x0 + 2, z0 - 5)) end)
+  check(math.abs(util.wrap180(sim.s.hdg - 90)) <= HDG_HOVER and worst_d <= 0.5,
+    "BRG +90 turns in place", string.format("hdg %.1f, worst off %.2f", sim.s.hdg, worst_d))
+  dock("fwd", 10) -- now facing east
+  dock("fwd", 10)
+  dock("fwd", 10)
+  local top = 0
+  sim.run(120, function(_, s) top = math.max(top, s.y) end)
+  check(sim.ap.nav.phase == "ARRIVED" and flat(sim, x0 + 32, z0 - 5) <= 0.5,
+    "three FWD 10 presses add up to 30 blocks east",
+    string.format("%s, off %.2f", tostring(sim.ap.nav.phase), flat(sim, x0 + 32, z0 - 5)))
+  check(top < 207, "docking never climbs to the transit floor", string.format("top %.2f", top))
+  local ok = sim.ap:command({ c = "dock", v = { move = "fwd", n = 0 } }, sim.s)
+  check(not ok, "a zero move is refused")
+  sim.cmd("spd", 10)
+  sim.cmd("mode", "CRUISE")
+  ok = sim.ap:command({ c = "dock", v = { move = "fwd", n = 1 } }, sim.s)
+  check(not ok, "docking moves are refused in CRUISE")
+end
+
+print("36. HOVER holds position on a hull with almost no drag")
+do
+  -- Drifting 1 m/s to starboard and 0.6 m/s ahead when HOVER engages.
+  local sim = plant.new({ y = 200, lift = 900, psi = 0, v_side = 1, v_fwd = 0.6,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(30)
+  local pt = sim.ap.hover_pt
+  check(pt ~= nil, "the drift is stopped and a point is held")
+  pt = pt or { x = 0, z = 0 }
+  local worst = 0
+  sim.run(120, function(s2) worst = math.max(worst, flat(s2, pt.x, pt.z)) end)
+  check(worst <= 0.5, "stays within 0.5 blocks of it for 2 minutes", string.format("worst %.2f", worst))
+  sim.ap:command({ c = "dock", v = { move = "stbd", n = 5 } }, sim.s)
+  sim.run(60)
+  check(flat(sim, pt.x + 5, pt.z) <= 0.5, "a dock move from HOVER starts from the held point",
+    string.format("off %.2f", flat(sim, pt.x + 5, pt.z)))
+end
+
+print("37. Dock hold settles when the props spin up slower than modelled")
+-- On the 3.0 ship (2026-11-22) a dock hold swung +-12 blocks at +-3 m/s for minutes:
+-- the props there reach a new RPM at about 25 RPM a tick, and asking for
+-- up to max_accel kept them reversing too late. The old tuning diverged in
+-- this model at 20 RPM a tick.
+for _, slew in ipairs({ 20, 16 }) do
+  local sim = plant.new({ y = 200, lift = 900, psi = 0, prop_slew = slew,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(20)
+  local x, z = sim.w.x, sim.w.z - 5
+  sim.w.vz = -3.5 -- already moving 3.5 m/s ahead when the move starts
+  local ok, msg = sim.ap:command({ c = "dock", v = { move = "fwd", n = 5 } }, sim.s)
+  assert(ok, msg)
+  local worst, t0 = 0, sim.w.t
+  sim.run(150, function(s2) if s2.w.t - t0 > 90 then worst = math.max(worst, flat(s2, x, z)) end end)
+  check(worst <= 0.5, slew .. " RPM a tick: within 0.5 blocks of the point after 90 s",
+    string.format("worst %.2f", worst))
+end
+
+print("38. Rear thrust strength: turns and mislearned saves")
+do
+  -- A save past max_accel_full is a mislearned value, not a hull: it is
+  -- discarded.
+  local bad = plant.new({ saved = { A = CFG.speed.max_accel_full * 1.2, Dn = 0, thrust_cap = CFG.controllers.thrust.cap } })
+  check(bad.ap.spd.A == CFG.speed.accel_full, "a saved A above max_accel_full falls back to the first guess",
+    string.format("A %.1f", bad.ap.spd.A))
+  -- A turn swings the velocity into the bow axis without any thrust; read
+  -- as acceleration it skewed A by a third.
+  local sim = nav_hull()
+  sim.cmd("spd", 20)
+  sim.cmd("mode", "CRUISE")
+  sim.run(40)
+  local before, lo = sim.ap.spd.A, math.huge
+  sim.cmd("brg", 90)
+  sim.run(60, function(s2) lo = math.min(lo, s2.ap.spd.A) end)
+  check(lo >= 0.8 * before, "a 90 deg turn at 20 m/s keeps A within 20%",
+    string.format("%.1f -> min %.1f", before, lo))
+end
+
+print("39. Station keeping: under 0.5 blocks in every direction")
+-- In-game conditions (measured on the 3.0 ship): writes reach the props 0.4 s late, a slight steady push
+-- and random gusts, and rear thrust or RCS strength a quarter to four times what
+-- was learned in cruise (the live fore/aft swing came from 4x stronger
+-- rear thrust than believed).
+for _, case in ipairs({
+  { "as learned", {} },
+  { "rear thrust 4x stronger", { thrust_full = 16 } },
+  { "rear thrust 4x weaker", { thrust_full = 1 } },
+  { "RCS 3x stronger", { rcs_accel = 1.8 } },
+  { "RCS 3x weaker", { rcs_accel = 0.2 } },
+  { "moving 3 m/s when HOVER engages, slow props", { v_fwd = 3, prop_slew = 20, thrust_full = 16 } },
+}) do
+  math.randomseed(3)
+  local o = { y = 200, lift = 900, psi = 30, thrust_delay = 8, rcs_delay = 8, gust = 0.1, push_x = 0.02, push_z = -0.02,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } }
+  for k, v in pairs(case[2]) do o[k] = v end
+  local sim = plant.new(o)
+  sim.cmd("alt", 200)
+  sim.cmd("brg", 30)
+  sim.cmd("mode", "HOVER")
+  sim.run(60)
+  local pt = sim.ap.hover_pt or { x = math.huge, z = math.huge }
+  local wx, wy, wz = 0, 0, 0
+  sim.run(120, function(s2)
+    wx = math.max(wx, math.abs(s2.w.x - pt.x))
+    wz = math.max(wz, math.abs(s2.w.z - pt.z))
+    wy = math.max(wy, math.abs(s2.w.y - 200))
+  end)
+  check(wx < 0.5 and wz < 0.5 and wy < 0.5, case[1] .. ": held within 0.5 blocks for 2 minutes",
+    string.format("x %.2f z %.2f y %.2f", wx, wz, wy))
+  local score, id = sim.w.peak_flicker()
+  check(score < 128, case[1] .. ": bearing flicker stays below destruction threshold", tostring(id) .. ": " .. score)
+end
+
+print("40. Station keeping after a reboot keeps the learned strengths")
+-- On the 3.0 ship a reboot started from the speed loop's belief again, and the first
+-- 40 s swung 2.5 blocks before each axis had relearned its gain.
+do
+  local function hull(saved, v0)
+    math.randomseed(5)
+    local sim = plant.new({ y = 200, lift = 900, psi = 30, thrust_delay = 8, rcs_delay = 8, gust = 0.1, thrust_full = 16, v_fwd = v0,
+      saved = saved })
+    sim.cmd("alt", 200)
+    sim.cmd("brg", 30)
+    sim.cmd("mode", "HOVER")
+    return sim
+  end
+  local first = hull({ k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } }, 0)
+  first.run(90)
+  local saved = first.ap:saved()
+  check(saved.station ~= nil and saved.station.f > 1.5 * saved.A * 0.82, "the stronger rear thrust are learned and saved",
+    string.format("%s m/s^2 at full (speed loop: %.1f)", tostring(saved.station and saved.station.f), saved.A))
+  local sim = hull(saved, 0.3)
+  local pt, worst = nil, 0
+  sim.run(90, function(s2)
+    pt = pt or s2.ap.hover_pt
+    if pt then worst = math.max(worst, math.sqrt((s2.w.x - pt.x) ^ 2 + (s2.w.z - pt.z) ^ 2)) end
+  end)
+  check(pt ~= nil and worst < 0.5, "after the reboot the point is held within 0.5 blocks from the start",
+    string.format("worst %.2f", worst))
+end
+
+-- A hull at Y 600 with in-game write delay and light gusts, holding in HOVER.
+local function trip_hull(o)
+  math.randomseed(11)
+  local opts = { y = 600, lift = 900, psi = 349, thrust_delay = 8, rcs_delay = 8, gust = 0.05,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } }
+  for k, v in pairs(o or {}) do opts[k] = v end
+  local sim = plant.new(opts)
+  sim.cmd("alt", opts.y)
+  sim.cmd("brg", opts.psi)
+  sim.cmd("mode", "HOVER")
+  sim.run(30)
+  return sim
+end
+
+print("41. NAV turning in place holds its spot")
+-- On the 3.0 ship a 140 deg turn toward the course moved the hull 30 blocks: the
+-- RCS pair that turns it also slid it sideways.
+do
+  -- (turn_slide sized to this RCS: about a fifth of its full sideways push, as on 3.0.)
+  local sim = trip_hull({ turn_slide = 0.15 })
+  local x0, z0, worst, aligned = sim.w.x, sim.w.z, 0, false
+  local h = math.rad(126)
+  assert(sim.ap:command({ c = "goto", v = { x = x0 + 3000 * math.sin(h), z = z0 - 3000 * math.cos(h), y = 600 } }, sim.s))
+  sim.run(60, function(s2, s)
+    if math.abs(util.wrap180(s.hdg - 126)) < CFG.nav.align_deg then aligned = true end
+    if not aligned then worst = math.max(worst, flat(s2, x0, z0)) end
+  end)
+  check(aligned and worst < 8, "a 137 deg turn moves the hull under 8 blocks", string.format("worst %.2f", worst))
+end
+
+print("42. NAV arrival: stop first, then station keeping and the descent")
+-- On the 3.0 ship the hull entered HOLD at 2.9 m/s and passed the point by 10
+-- blocks; the descent started while it passed over, paused when it drifted
+-- off, fell 9-19 blocks below the pause and climbed back.
+do
+  local sim = trip_hull({ psi = 90 })
+  local tx, tz = sim.w.x + 400, sim.w.z
+  assert(sim.ap:command({ c = "goto", v = { x = tx, z = tz, y = 150, brg = 90 } }, sim.s))
+  local past, off_descending, low, climb_back = 0, 0, math.huge, 0
+  sim.run(400, function(s2, s)
+    local ph = s2.ap.nav.phase
+    if ph == "HOLD" or ph == "ARRIVED" then
+      past = math.max(past, s2.w.x - tx)
+      if s.vy < -0.5 then off_descending = math.max(off_descending, flat(s2, tx, tz)) end
+      low = math.min(low, s.y)
+      climb_back = math.max(climb_back, s.y - low)
+    end
+  end)
+  check(past < 1, "never passes the point by a block", string.format("%.2f", past))
+  check(off_descending < 3, "descends only over the point", string.format("up to %.2f blocks off", off_descending))
+  check(climb_back < 1, "never climbs back during the descent", string.format("%.2f", climb_back))
+  check(sim.ap.nav.phase == "ARRIVED" and flat(sim, tx, tz) < 0.5 and math.abs(sim.s.y - 150) < 0.5,
+    "ARRIVED on the point at Y 150", string.format("%s, off %.2f, y %.2f", tostring(sim.ap.nav.phase), flat(sim, tx, tz), sim.s.y))
+end
+
+print("43. Rear thrust strength is kept at sea level and scaled by the air density")
+-- Air at Y 600 is half as dense as at the ground: a strength learned up
+-- there made the rear thrust several times stronger than believed low down.
+-- (No write delay here: the learner does not model it, and it biases what
+-- is learned low.)
+do
+  local sim = trip_hull({ psi = 90, thrust_delay = 0, rcs_delay = 0 })
+  sim.cmd("spd", 20)
+  sim.cmd("mode", "CRUISE")
+  sim.run(40)
+  sim.cmd("spd", 0)
+  sim.run(30)
+  sim.cmd("mode", "HOVER")
+  sim.cmd("alt", 150)
+  sim.run(150)
+  local true_full = sim.p.thrust_full * plant.rho(sim.s.y) / plant.rho(62)
+  local believed = sim.ap.spd:accel_full(sim.s)
+  check(math.abs(believed / true_full - 1) < 0.2, "learned at Y 600, believed within 20% at Y 150",
+    string.format("believed %.1f, true %.1f m/s^2 at full", believed, true_full))
+end
+
+print("44. A ship that stops ticking pauses control")
+-- On the 3.0 ship the ship's chunk stopped ticking at Y 120: telemetry repeated the
+-- same sample, the hover learner fitted 5100 RPM and the lift went to the
+-- 5500 cap, ready to fling the hull up when it ticked again.
+do
+  local sim = plant.new({ y = 200, lift = 900, psi = 0,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(40)
+  local k0 = sim.ap.alt.k
+  sim.w.frozen = true
+  sim.run(600)
+  local paused = false
+  for _, a in ipairs(sim.ap:alerts(sim.s, sim.w.t)) do if a:find("CONTROL PAUSED", 1, true) then paused = true end end
+  check(paused, "the pause is shown")
+  check(math.abs(sim.ap.alt.k / k0 - 1) < 0.01, "the hover calibration is not relearned while frozen",
+    string.format("k x%.2f", sim.ap.alt.k / k0))
+  local hover = sim.ap.alt:hover_rpm(sim.s.rho)
+  check(math.abs(sim.w.cmd.lift - hover) < 0.1 * hover, "the lift waits at the hover RPM",
+    string.format("%d RPM, hover %.0f", sim.w.cmd.lift, hover))
+  sim.w.frozen = false
+  local lo, hi = math.huge, -math.huge
+  sim.run(30, function(_, s) lo, hi = math.min(lo, s.y), math.max(hi, s.y) end)
+  check(hi - 200 < 2 and 200 - lo < 2, "ticking again, altitude stays within 2 blocks",
+    string.format("%.2f..%.2f", lo, hi))
 end
 
 print(failures == 0 and "ALL FLIGHT CHECKS PASSED" or (failures .. " FLIGHT CHECK(S) FAILED"))

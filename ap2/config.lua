@@ -44,6 +44,7 @@ return {
     bow_min_accel = 0.05, -- m/s^2 at full thrust: smaller responses are not trusted
     bow_snap_deg = 25,    -- the learned direction must be this close to a grid axis
     bow_streak = 4,       -- and give the same axis this many windows running
+    vote_force = 0.1,     -- share of full rear thrust a window needs to vote on the bow axis
   },
 
   loop_period = 0.1,    -- control loop period, seconds
@@ -70,7 +71,9 @@ return {
     lift_reserve = 20,    -- RCS score kept free for elevation writes
     prop_slew = 32,       -- Clockwork props change spin by at most this RPM per tick
     min_interval = { lift = 1.0, thrust = 1.0, rcs = 1.0 }, -- seconds between writes to one controller
-    deadband = { lift = 5, thrust = 15, rcs = 100 },        -- smallest RPM change worth a write
+    deadband = { lift = 10, thrust = 15, rcs = 100 },       -- smallest RPM change worth a write
+    lift_fine = 5,        -- elevation deadband while station keeping (10 cycles altitude half a block)
+    lift_priority = 20,   -- an elevation step this big (RPM) is written before rear thrust and RCS
     weight = { lift = 3, thrust = 2, rcs = 1.5 },            -- who gets the next write
     slew = { thrust = 400, lift = 300, rcs = 1000 },         -- largest RPM change per write
     stress_high = 0.85,   -- normal thrust may not push stress past this share of capacity
@@ -91,8 +94,7 @@ return {
     int_gain = 0.02,      -- altitude integral, (m/s^2) per block-second
     int_limit = 1.0,      -- integral limit, m/s^2
     int_zone = 6,         -- integral runs inside this many blocks
-    hold_band = 1.0,      -- settled within this many blocks (and |vy| < 0.25): lift RPM is held
-    hold_release = 1.5,   -- held lift RPM is recomputed once the hull drifts this many blocks
+    hold_band = 1.0,      -- within this many blocks (and |vy| < 0.4) the phase shows HOLD
     reverse_lift = true,  -- allow negative elevation RPM (pull down) when airborne
     -- Hover calibration. Lift = k * airDensity(y) * rpm^2, learned in flight.
     default_hover_rpm = 430, -- first guess at sea-level density, before any learning
@@ -108,23 +110,32 @@ return {
     max = 35,             -- hard speed cap, m/s
     cap_margin = 0.5,     -- the speed reference stops this far under the cap
     ramp_time = 12,       -- reference reaches the new target in this many s (requirement: within 15 s)
+    stop_time = 10.8,     -- a stop's reference reaches 0 in this many s; braking ends within 15 s
     min_ramp = 0.3,       -- slowest reference ramp, m/s^2
-    vel_gain = 0.8,       -- (m/s^2) per m/s of speed error
+    jerk = 0.5,           -- m/s^3: the speed reference eases into its target this gently
+    vel_gain = 1.0,       -- (m/s^2) per m/s of predicted speed error
+    thrust_lag = 1.2,     -- minimum preview horizon; grows if paced RPM ramp-down needs longer
     int_gain = 0.15,      -- integral (m/s^2) per (m/s * s)
     int_limit = 2.0,      -- integral limit, m/s^2
+    max_accel = 4,        -- largest acceleration asked for beyond drag, m/s^2
+    max_brake = 5,        -- and the largest deceleration while a stop slows the hull, m/s^2
     stop_band = 0.2,      -- stopped: brake drift down to this (m/s), then the rear thrusters rest
     hover_engage = 0.8,   -- stopped: drift (m/s) that wakes the rear thrusters again
     hold_band = 0.3,      -- cruising within this of the target speed (m/s): thrust is held
-    hold_release = 1.0,   -- held thrust is recomputed once speed drifts this far (m/s)
+    hold_release = 0.5,   -- release early enough to stay near either signed target, including the cap margin
     pitch_limit = 6,      -- degrees of acceleration-induced nose dip before thrust is held back
-    -- Thrust model a = A*f - D*v|v| (f = normalised force, rpm^2/cap^2), learned in flight.
+    probe_force = 1,      -- share of full thrust allowed until the bow axis is confirmed (this ship's rear thrust is weak)
+    -- Thrust model a = A*f - D*v|v| (f = normalised force, rpm^2/cap^2), learned in flight
+    -- and kept at sea-level air density (scaled by the density at the hull).
     accel_full = 1.5,     -- first guess: m/s^2 at full rear thrust
+    min_accel_full = 0.3, -- m/s^2 at full thrust: a learned or saved value below this is not believed
+    max_accel_full = 30,  -- and above this (a save above it is discarded)
     top_speed = 40,       -- first guess: speed where full thrust equals drag
   },
 
   heading = {
     bearing_gain = 0.2,   -- (deg/s) of yaw rate per degree of bearing error
-    max_rate = 4,         -- max yaw rate, deg/s
+    max_rate = 15,        -- max commanded yaw rate, deg/s (yaw_accel limits how much of it a turn uses)
     yaw_accel = 0.15,     -- yaw deceleration planned when arriving, deg/s^2 (RCS updates lag ~3 s)
     rate_gain = 0.4,      -- (deg/s^2) per deg/s of yaw-rate error
     int_gain = 0.1,       -- integral (deg/s^2) per (deg/s * s)
@@ -151,17 +162,75 @@ return {
     -- max_authority (about 0.06), so a high estimate can still come down.
     learn_min_force = 0.03,
     probe_limit = 0.2,    -- sideways force allowed until the bow axis is confirmed
-    -- Sideslip: drift past sway_engage (m/s) is braked with the same-side
-    -- pullers until it is under sway_settle, then the sway force rests.
+    -- Sideslip: outside station keeping, drift past sway_engage (m/s) is braked
+    -- with the same-side pullers until it is under sway_settle, then the sway
+    -- force rests.
     sway_authority = 0.75, -- first guess: m/s^2 sideways at full RCS
     min_sway_authority = 0.02,
     sway_gain = 0.3,      -- (m/s^2) per m/s of sideslip
     sway_engage = 0.5,    -- m/s
     sway_settle = 0.15,   -- m/s
-    sway_guard_time = 10, -- s: if the drift has grown after braking this long, the brake stops
     sway_lag = 1.0,       -- s: drift the props' current spin will still add (they spin down slowly)
+    turn_yield_drift = 0.5, -- m/s sideways (off target): the turn slows and the sideways force gets the RCS first
+    turn_yield_rate = 3,  -- deg/s: turn rate cap while yielding
+    turn_yield_speed = 2, -- m/s: only below this forward speed (turning in place; a cruise turn slides by design)
     yaw_lag = 0.8,        -- s: lead on yaw rate for turn force still spinning up or down
   },
+
+  -- Identical position and velocity for this many seconds: the ship is not
+  -- being simulated (chunk not ticking); control and learning pause.
+  freeze_time = 1.0,
+
+  -- NAV: 'goto' and routes (see ap2/nav.lua).
+  nav = {
+    speed = 25,            -- default transit speed, m/s ('spd' changes it while NAV flies)
+    min_speed = 5,         -- slowest transit speed 'spd' may set
+    min_transit_alt = 500, -- CLIMB and TRANSIT fly at least this high (ground Warium fire); a stop's Y is reached over the point
+    brake_accel = 0.5,     -- planned deceleration approaching a stop, m/s^2
+    stop_margin = 4,       -- blocks short of a stop where the transit profile reaches 0
+    align_deg = 20,        -- no forward speed while the bow is further than this off the course
+    capture = 8,           -- stop waypoint: HOLD takes over inside this distance
+    pass_radius = 12,      -- fly-through waypoint: the next leg starts inside this distance
+    translate_radius = 24, -- a stop this close when its leg starts is reached by translation alone
+    climb_band = 1.5,      -- CLIMB ends within this many blocks of the transit altitude
+    arrive = 1.0,          -- a stop counts as reached within this many blocks (with bearing and altitude)
+    stop_speed = 0.5,      -- HOLD: the speed loop brakes until ground speed is under this (m/s)
+    stop_push = 0.05,      -- and the rear thrust's props push under this (m/s^2); then station keeping holds the point
+    pause_vy = 0.3,        -- a paused descent holds the height where its vertical speed fell under this (m/s)
+    settle_time = 3,       -- s settled at a stop before the next leg starts
+    max_legs = 20,
+    max_points = 30,
+  },
+
+  -- Station keeping (HOVER, NAV HOLD, DOCK): see ap2/station.lua.
+  station = {
+    capture = 0.5,         -- HOVER takes its point once ground speed drops under this (m/s), where the hull will stop
+    lead = 1.0,            -- s: steer on the hull's position this far ahead (server delay, paced writes, prop spin)
+    pos_gain = 0.25,       -- (m/s) wanted per block of error
+    plan_accel = 0.08,     -- m/s^2: the wanted speed slows at this rate approaching the point
+    vel_gain = 0.4,        -- m/s^2 per m/s of speed error
+    int_gain = 0.004,      -- m/s^2 per block-second (cancels steady pushes)
+    int_limit = 0.08,      -- m/s^2
+    int_zone = 2,          -- blocks: the integral only runs this close to the point
+    max_accel = 0.15,      -- m/s^2 asked of the rear thrust or the RCS
+    fwd_max = 2,           -- fastest fore/aft move, m/s
+    side_max = 1.5,        -- fastest sideways move, m/s
+    delay = 0.4,           -- s from a write to the props answering (fitted from recordings)
+    learn_window = 0.5,    -- s per sample of each axis' learned gain
+    learn_forget = 0.98,   -- per sample (about 25 s memory)
+    learn_min_accel = 0.01, -- m/s^2 of modelled push needed to learn from a sample
+    min_gain = 0.2,        -- learned gain bounds (real strength / the strength the speed and sway loops learned)
+    max_gain = 8,
+  },
+
+  -- Flight recorder ('rec on'): one CSV row every 'every' control steps.
+  rec = { every = 2, min_free = 100000 }, -- stops itself when the disk has less than min_free bytes
+
+  -- Host inbox: commands in terminal syntax, one per line, written into this
+  -- computer's folder on the server host. Replies are appended to log; while
+  -- the inbox was used in the last 'active' s, a status snapshot is written
+  -- every 'poll' s.
+  host = { inbox = "/ap2_host.in", log = "/ap2_host.log", status = "/ap2_host.status", poll = 1, active = 900 },
 
   -- DEBUG mode RPM for every controller (written to the block as is).
   debug_rpm = 15,
@@ -178,4 +247,7 @@ return {
   -- Files on the flight computer.
   cal_file = "/ap2_cal.dat",
   mfd_file = "/ap2_mfd.dat",
+  rcs_off_file = "/ap2_rcs.off",  -- present while the helm steers (rcs off)
+  nav_file = "/ap2_nav.dat",      -- waypoints and the stored route
+  rec_file = "/ap2_rec.csv",      -- flight recorder output
 }

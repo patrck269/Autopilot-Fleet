@@ -7,8 +7,14 @@ local actuators = require("ap2.actuators")
 local autopilot = require("ap2.autopilot")
 local store = require("ap2.store")
 local cmdline = require("ap2.cmdline")
+local recorder = require("ap2.recorder")
 
 local M = {}
+
+-- Flight recorder commands.
+local REC = { rec_on = true, rec_off = true }
+-- Commands that change the saved waypoints or route.
+local NAV_SAVE = { route_add = true, route_clear = true, wp_save = true, wp_del = true }
 
 local function show_errors(title, errors, warnings)
   term.setBackgroundColor(colors.black)
@@ -59,7 +65,9 @@ function M.run(cfg, opts)
   local bank = actuators.new(cfg, devices)
   bank:seed()
   local tel = telemetry.new(cfg, { ship = ship, aero = aero, clock = os.clock })
-  local ap = autopilot.new(cfg, saved, tel.rho_at(62), tel)
+  local ap = autopilot.new(cfg, saved, tel.rho_at(62), tel,
+    { rcs_off = fs.exists(cfg.rcs_off_file), nav = store.load(cfg.nav_file) })
+  local rec = recorder.new(cfg)
   local ship_id = ship.getId and ship.getId() or nil
   local others = {} -- other flight computers heard on this ship: id -> time
   local slug = ship.getSlug and ship.getSlug() or "ship"
@@ -69,7 +77,9 @@ function M.run(cfg, opts)
   -- the current altitude instead of letting the hull drift.
   local lift = bank:applied("lift")
   if lift > 0 then
-    if math.abs(last_s.vy) < 0.5 then ap.alt:seed_from_hover(lift, last_s.rho) end
+    -- Seed the hover from the elevation only without a saved calibration: a
+    -- ship that was not ticking leaves it wherever a wound-up loop put it.
+    if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) then ap.alt:seed_from_hover(lift, last_s.rho) end
     ap.tgt.alt = util.round(last_s.y)
     ap:engage("HOVER", last_s)
   end
@@ -86,6 +96,10 @@ function M.run(cfg, opts)
     local alerts = ap:alerts(s, now)
     for _, f in pairs(faults) do alerts[#alerts + 1] = f end
     for _, a in ipairs(bank:alerts(now)) do alerts[#alerts + 1] = a end
+    if rec.full then alerts[#alerts + 1] = "RECORDER FULL: " .. cfg.rec_file end
+    if rec.h then alerts[#alerts + 1] = "RECORDING" end
+    local names = ap.nav:names()
+    while #names > 10 do table.remove(names) end
     local tgt_alt = ap.tgt.alt or s.y
     local rho_t = tel.rho_at(tgt_alt)
     return {
@@ -93,17 +107,18 @@ function M.run(cfg, opts)
       mode = ap.mode,
       tgt = { alt = ap.tgt.alt, brg = ap.tgt.brg, spd = ap.tgt.spd },
       s = {
-        x = s.x, y = s.y, z = s.z, vy = s.vy, gs = s.gs, v_fwd = s.v_fwd, v_side = s.v_side,
-        hdg = s.hdg, track = s.track, pitch = s.pitch, roll = s.roll, yaw_rate = s.yaw_rate,
+        x = s.x, y = s.y, z = s.z, vy = s.vy,
+        gs = s.ground.gs, v_fwd = s.ground.v_fwd, v_side = s.ground.v_side,
+        hdg = s.hdg, track = s.ground.track, pitch = s.pitch, roll = s.roll, yaw_rate = s.yaw_rate,
         rho = s.rho, mass = s.mass,
       },
       alt = {
-        phase = (ap.mode == "HOVER" or ap.mode == "CRUISE") and a.phase or "OFF",
+        phase = autopilot.FLYING[ap.mode] and a.phase or "OFF",
         k = a.k, hover_now = a:hover_rpm(s.rho), hover_tgt = a:hover_rpm(rho_t), rho_tgt = rho_t,
         grounded = a.grounded, samples = a.samples, saturated = a.saturated, integ = a.integ,
       },
       spd = {
-        phase = ap.mode == "CRUISE" and ap.spd.phase or (ap.mode == "HOVER" and "STOP" or "OFF"),
+        phase = (ap.mode == "CRUISE" or ap.mode == "NAV") and ap.spd.phase or (ap.mode == "HOVER" and "STOP" or "OFF"),
         v_ref = ap.spd.v_ref, A = ap.spd.A, drag35 = ap.spd:drag(35), pitch_hold = ap.spd.pitch_hold,
       },
       hdg = {
@@ -116,6 +131,16 @@ function M.run(cfg, opts)
       },
       rsc = bank:snapshot(now),
       eng = gauges,
+      nav = {
+        phase = ap.nav.phase,
+        last = ap.nav.last,
+        speed = ap.nav.speed,
+        docking = ap.nav.docking,
+        points = names,
+        route_n = #ap.nav.route,
+      },
+      rec = { on = rec.h ~= nil, rows = rec.rows, full = rec.full },
+      rcs_off = ap.rcs_off,
       alerts = alerts,
       warnings = warnings,
       events = ap.events,
@@ -127,22 +152,76 @@ function M.run(cfg, opts)
   local function handle(msg, from)
     if type(msg) ~= "table" then return end
     if msg.ship and ship_id and msg.ship ~= ship_id then return end
-    local ok, text = ap:command({ c = msg.c, v = msg.v }, last_s)
-    if ok and msg.c == "mode" and msg.v == "KILL" then bank:kill() end
-    if ok and msg.c == "rcs_apply" then
-      -- The layout picks which peripheral drives which corner: save it and
-      -- restart so every controller is wrapped under its new corner. The lift
-      -- keeps spinning, so the restarted program takes over in HOVER.
-      store.save(cfg.cal_file, ap:saved())
-      reboot_at = os.clock() + 1
+    local ok, text
+    if REC[msg.c] then
+      if msg.c == "rec_on" then
+        ok, text = rec:start()
+      else
+        rec:stop()
+        ok, text = true, "recording stopped (" .. rec.rows .. " rows)"
+      end
+    else
+      ok, text = ap:command({ c = msg.c, v = msg.v }, last_s)
+      if ok and NAV_SAVE[msg.c] then store.save(cfg.nav_file, ap.nav:saved()) end
+      if ok and msg.c == "mode" and msg.v == "KILL" then bank:kill() end
+      if ok and msg.c == "rcs_apply" then
+        -- The layout picks which peripheral drives which corner: save it and
+        -- restart so every controller is wrapped under its new corner. The lift
+        -- keeps spinning, so the restarted program takes over in HOVER.
+        store.save(cfg.cal_file, ap:saved())
+        reboot_at = os.clock() + 1
+      end
+      -- The helm keeps steering after a reboot until 'rcs on'.
+      if ok and msg.c == "rcs_off" then store.save(cfg.rcs_off_file, { off = true }) end
+      if ok and msg.c == "rcs_on" and fs.exists(cfg.rcs_off_file) then fs.delete(cfg.rcs_off_file) end
+      -- Save at once, so a restart cannot bring the old strength back.
+      if ok and msg.c == "rcs_reset" then store.save(cfg.cal_file, ap:saved()) end
     end
-    -- Save at once, so a restart cannot bring the old strength back.
-    if ok and msg.c == "rcs_reset" then store.save(cfg.cal_file, ap:saved()) end
     message = text
-    if from and from ~= "terminal" then link:reply(from, { ok = ok, text = text, seq = msg.seq }) end
+    if from and from ~= "terminal" and from ~= "host" then link:reply(from, { ok = ok, text = text, seq = msg.seq }) end
     link:send_status(status(os.clock()))
     sent_at = os.clock()
     return ok, text
+  end
+
+  -- Host inbox: terminal-syntax commands written into this computer's
+  -- folder from the server host, one per line. Replies go to host.log; a
+  -- status snapshot is kept in host.status while the inbox is in use.
+  local host_seen = -math.huge
+  local function host_snapshot(now)
+    local s = last_s
+    local g = s.ground or {}
+    return {
+      t = now, mode = ap.mode, x = s.x, y = s.y, z = s.z, vy = s.vy, hdg = s.hdg,
+      gs = g.gs, v_fwd = g.v_fwd, v_side = g.v_side, pitch = s.pitch, roll = s.roll, yaw_rate = s.yaw_rate,
+      tgt = { alt = ap.tgt.alt, brg = ap.tgt.brg, spd = ap.tgt.spd },
+      alt_phase = ap.alt.phase, grounded = ap.alt.grounded, spd_phase = ap.spd.phase, v_ref = ap.spd.v_ref,
+      nav = ap.nav.phase, rec = { on = rec.h ~= nil, rows = rec.rows, full = rec.full },
+      alerts = ap:alerts(s, now), msg = message,
+    }
+  end
+  local function host_poll(now)
+    local hc = cfg.host
+    if fs.exists(hc.inbox) then
+      local h = fs.open(hc.inbox, "r")
+      local text = h and h.readAll() or ""
+      if h then h.close() end
+      fs.delete(hc.inbox)
+      host_seen = now
+      local log = fs.open(hc.log, "a")
+      for line in text:gmatch("[^\r\n]+") do
+        local cmd, err = cmdline.parse(line)
+        local ok, reply
+        if type(cmd) == "table" then
+          ok, reply = handle(cmd, "host")
+        else
+          ok, reply = false, cmd == "help" and "help is terminal-only" or err
+        end
+        if log then log.writeLine(string.format("%.1f %s -> %s %s", now, line, ok and "OK" or "REJECTED", tostring(reply))) end
+      end
+      if log then log.close() end
+    end
+    if now - host_seen < hc.active then store.save(hc.status, host_snapshot(now)) end
   end
 
   local function control()
@@ -150,6 +229,7 @@ function M.run(cfg, opts)
     local timer = os.startTimer(period)
     local last = os.clock()
     local save_at = os.clock() + 30
+    local host_at = os.clock()
     while true do
       local ev, id = os.pullEvent("timer")
       if id == timer then
@@ -168,12 +248,17 @@ function M.run(cfg, opts)
           last_s = s
           local out = ap:step(s, now, dt, bank)
           for _, ch in ipairs(actuators.ORDER) do bank:set(ch, out[ch]) end
+          rec:sample(now, s, ap, bank)
         else
           faults.telemetry = "SHIP TELEMETRY: " .. tostring(s)
         end
         if now - sent_at >= cfg.status_period then
           link:send_status(status(now))
           sent_at = now
+        end
+        if now >= host_at then
+          host_at = now + cfg.host.poll
+          host_poll(now)
         end
         if reboot_at and now >= reboot_at then os.reboot() end
         if now >= save_at then
@@ -183,8 +268,11 @@ function M.run(cfg, opts)
             if a == nil or b == nil then return a ~= b end
             return math.abs(a - b) > tol * math.max(math.abs(b), 1e-9)
           end
+          local st, st0 = cur.station or {}, last_saved.station or {}
           if moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
             or moved(cur.yaw_b, last_saved.yaw_b, 0.05) or cur.rcs_cap ~= last_saved.rcs_cap
+            or cur.thrust_cap ~= last_saved.thrust_cap
+            or moved(st.f, st0.f, 0.05) or moved(st.s, st0.s, 0.05)
             or (cur.bow ~= nil) ~= (last_saved.bow ~= nil)
             or (cur.bow and last_saved.bow and util.dot(cur.bow, last_saved.bow) < 0.9) then
             store.save(cfg.cal_file, cur)
@@ -249,7 +337,11 @@ function M.run(cfg, opts)
 
   local function terminal()
     local prompt = cmdline.prompt()
-    local help = false
+    local help_top = nil -- first help line on screen; nil while help is closed
+    local function help_size()
+      local _, h = term.getSize()
+      return h - 4 -- title row, footer row, reply row and prompt row
+    end
     local redraw = os.startTimer(0.5)
     local function draw()
       local st = status(os.clock())
@@ -261,28 +353,35 @@ function M.run(cfg, opts)
         term.setTextColor(color or colors.white)
         term.write(text:sub(1, w))
       end
-      local s = st.s
-      line(1, "AUTOPILOT 2.0 FLIGHT  " .. st.slug, colors.yellow)
-      line(2, "Mode " .. st.mode .. "   ALT " .. st.alt.phase .. "   SPD " .. st.spd.phase,
-        st.mode == "KILL" and colors.red or colors.lime)
-      line(3, string.format("Y %s -> %s  VS %s m/s", util.fmt(s.y, 1), util.fmt(st.tgt.alt, 0), util.fmt(s.vy, 2)))
-      line(4, string.format("HDG %s -> %s  SPD %s -> %s m/s", util.compass(s.hdg), util.compass(st.tgt.brg),
-        util.fmt(s.v_fwd, 1), util.fmt(st.tgt.spd, 0)))
-      line(5, string.format("Pitch %s  Roll %s  Hover %s RPM", util.fmt(s.pitch, 1), util.fmt(s.roll, 1),
-        util.fmt(st.alt.hover_now, 0)))
-      local y = 6
-      for _, id in ipairs(actuators.ORDER) do
-        local r = st.rsc[id]
-        line(y, string.format("%-16s %6s / %6s", r.label, util.fmt(r.app, 0), util.fmt(r.des, 0)),
-          r.present and colors.lightGray or colors.red)
-        y = y + 1
+      if help_top then
+        local lines, top, page, pages = cmdline.help_view(help_top, help_size())
+        help_top = top
+        line(1, string.format("HELP  page %d/%d", page, pages), colors.yellow)
+        for i, hl in ipairs(lines) do line(1 + i, hl, colors.lightGray) end
+        line(h - 2, "up/down, PgUp/PgDn, wheel: scroll  Enter: close", colors.gray)
+      else
+        local s = st.s
+        line(1, "AUTOPILOT 2.0 FLIGHT  " .. st.slug, colors.yellow)
+        line(2, "Mode " .. st.mode .. "   ALT " .. st.alt.phase .. "   SPD " .. st.spd.phase,
+          st.mode == "KILL" and colors.red or colors.lime)
+        line(3, string.format("Y %s -> %s  VS %s m/s", util.fmt(s.y, 1), util.fmt(st.tgt.alt, 0), util.fmt(s.vy, 2)))
+        line(4, string.format("HDG %s -> %s  SPD %s -> %s m/s", util.compass(s.hdg), util.compass(st.tgt.brg),
+          util.fmt(s.v_fwd, 1), util.fmt(st.tgt.spd, 0)))
+        line(5, string.format("Pitch %s  Roll %s  Hover %s RPM", util.fmt(s.pitch, 1), util.fmt(s.roll, 1),
+          util.fmt(st.alt.hover_now, 0)))
+        local y = 6
+        for _, id in ipairs(actuators.ORDER) do
+          local r = st.rsc[id]
+          line(y, string.format("%-16s %6s / %6s", r.label, util.fmt(r.app, 0), util.fmt(r.des, 0)),
+            r.present and colors.lightGray or colors.red)
+          y = y + 1
+        end
+        for i = 1, math.min(#st.alerts, h - y - 2) do
+          line(y, st.alerts[i], colors.orange)
+          y = y + 1
+        end
       end
-      local list = help and cmdline.HELP or st.alerts
-      for i = 1, math.min(#list, h - y - 2) do
-        line(y, list[i], help and colors.lightGray or colors.orange)
-        y = y + 1
-      end
-      line(h - 1, message, colors.lightGray)
+      line(h - 1, message or "type help for commands (help 2 for page 2)", colors.lightGray)
       line(h, "> " .. prompt.text, colors.white)
       term.setCursorPos(math.min(w, 3 + #prompt.text), h)
       term.setCursorBlink(true)
@@ -292,13 +391,21 @@ function M.run(cfg, opts)
       if ev[1] == "timer" and ev[2] == redraw then
         redraw = os.startTimer(0.5)
         draw()
+      elseif help_top and (ev[1] == "mouse_scroll"
+        or (ev[1] == "key" and (ev[2] == keys.up or ev[2] == keys.down or ev[2] == keys.pageUp or ev[2] == keys.pageDown))) then
+        local size = help_size()
+        local step = ev[1] == "mouse_scroll" and ev[2]
+          or ev[2] == keys.up and -1 or ev[2] == keys.down and 1
+          or ev[2] == keys.pageUp and -size or size
+        help_top = help_top + step
+        draw()
       else
         local line = prompt.handle(ev)
         if line then
           local cmd, err = cmdline.parse(line)
-          help = false
+          help_top = nil
           if cmd == "help" then
-            help = true
+            help_top = ((err or 1) - 1) * help_size() + 1
           elseif cmd then
             handle(cmd, "terminal")
           elseif err ~= "" then

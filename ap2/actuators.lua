@@ -48,6 +48,8 @@ M.__index = M
 
 M.ORDER = { "lift", "thrust", "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
 local RCS = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
+-- Controllers per group (one elevation and one rear thrust controller here).
+M.GROUPS = { lift = { "lift" }, thrust = { "thrust" }, rcs = RCS }
 
 local GROUP = {
   lift = "lift", thrust = "thrust",
@@ -190,6 +192,19 @@ function M:prop(id, now)
   return self.ch[id].prop or self.ch[id].applied or 0
 end
 
+-- One collective RPM for a group: the RPM that, on every controller of the
+-- group, makes the same total force (mean of rpm|rpm|). With now: the
+-- modelled prop spin; without: the RPM on the controllers.
+function M:effective(group, now)
+  local ids = M.GROUPS[group]
+  local sum = 0
+  for _, id in ipairs(ids) do
+    local v = now and self:prop(id, now) or self:applied(id)
+    sum = sum + util.ssq(v)
+  end
+  return util.ssqrt(sum / #ids)
+end
+
 -- A stressometer reading of the engine network. Learn stress per RPM when all
 -- writes since the previous sample belong to one controller group. An RCS pair
 -- is written on consecutive ticks, so requiring exactly one write leaves its
@@ -326,7 +341,11 @@ function M:rcs_governed(now)
   local lift_imp = self:impact(lift)
   local lift_growth = 0
   if lift.desired and lift.applied and lift_imp then
-    lift_growth = lift_imp * math.max(0, math.abs(lift.desired) - math.abs(lift.applied))
+    -- An elevation trim (under lift_priority RPM: closed-loop altitude makes
+    -- them all the time) does not take power from steering.
+    local grow = math.max(0, math.abs(lift.desired) - math.abs(lift.applied))
+    if grow < self.cfg.lift_priority then grow = 0 end
+    lift_growth = lift_imp * grow
     base = base + lift_growth
   end
   -- If lift needs more power, RCS first sheds enough for lift to reach the
@@ -417,8 +436,9 @@ function M:next_value(c, now, in_batch)
   local delta = want - have
   -- Deadband only between two running speeds: starting or stopping is always
   -- written. DEBUG (self.exact) writes exactly what it asks for.
-  if not in_batch and not self.exact and want ~= 0 and have ~= 0
-    and math.abs(delta) < self.cfg.deadband[c.group] then
+  -- While station keeping (self.fine_lift) the elevation is trimmed finer.
+  local deadband = (c.group == "lift" and self.fine_lift) and self.cfg.lift_fine or self.cfg.deadband[c.group]
+  if not in_batch and not self.exact and want ~= 0 and have ~= 0 and math.abs(delta) < deadband then
     return nil
   end
   local slew = self.cfg.slew[c.group]
@@ -510,7 +530,9 @@ function M:service(now)
     if v ~= nil then return write(self, c, v, now) end
   end
 
-  -- Otherwise the elevation, then the largest weighted need.
+  -- Otherwise the elevation, then the largest weighted need. An elevation
+  -- trim (a step under lift_priority RPM) waits its turn like the others:
+  -- holding altitude closed-loop trims the elevation often.
   local best, best_v, best_need, best_group = nil, nil, -1, nil
   for _, id in ipairs({ "lift", "thrust" }) do
     local c = self.ch[id]
@@ -519,7 +541,7 @@ function M:service(now)
       local sheds = math.abs(v) < math.abs(c.applied or 0)
       if self:fits({ id }, now, id ~= "lift" and not sheds) then
         local need = math.abs((c.desired or 0) - (c.applied or 0)) / c.cap * self.cfg.weight[c.group]
-        if id == "lift" then need = need + 1000 end
+        if id == "lift" and math.abs(v - (c.applied or 0)) >= self.cfg.lift_priority then need = need + 1000 end
         if need > best_need then best, best_v, best_need = c, v, need end
       end
     end
