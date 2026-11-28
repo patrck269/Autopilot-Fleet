@@ -81,6 +81,7 @@ end
 function M:reset()
   self.integ = 0
   self.sway_active = false
+  self.sway_t, self.sway_growing = nil, false
 end
 
 -- Learn the turning authority from 0.5 s windows. u is the turn force the
@@ -167,10 +168,12 @@ function M:command(s, bearing, dt, deadzone, sway, pending)
   -- have once the props' current spin has played out.
   local sw = 0
   self.drift = 0
+  self.sway_growing = false
   if sway and sway.force then
     -- Station keeping computes the sway force itself (ap3/station.lua).
     self.drift = sway.drift
     self.sway_active = sway.force ~= 0
+    self.sway_t = nil
     local slimit = sway.limit or 1
     return share(u, util.clamp(sway.force, -slimit, slimit))
   end
@@ -187,7 +190,21 @@ function M:command(s, bearing, dt, deadzone, sway, pending)
       local auth = math.max(sway.auth, c.min_sway_authority)
       local slimit = sway.limit or 1
       sw = util.clamp(-c.sway_gain * ahead / auth, -slimit, slimit)
+      -- A brake that pushes the wrong way (RCS corners mislabelled) lets the
+      -- drift grow for as long as it runs. A fast yaw slides the hull too, so
+      -- the clock restarts while the hull turns.
+      if self.sway_t == nil then self.sway_t, self.sway_err0 = 0, math.abs(err) end
+      self.sway_t = self.sway_t + dt
+      if math.abs(s.yaw_rate) > 2 * c.engage_rate then
+        self.sway_t = 0
+        self.sway_err0 = math.max(self.sway_err0, math.abs(err))
+      end
+      self.sway_growing = self.sway_t > c.sway_alert_time and math.abs(err) > 1.2 * self.sway_err0 + 0.2
+    else
+      self.sway_t = nil
     end
+  else
+    self.sway_t = nil
   end
   return share(u, sw)
 end

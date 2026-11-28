@@ -77,6 +77,21 @@ none, err = cmdline.parse("dock left 5")
 A.eq(none, nil, "unknown dock direction is refused")
 A.eq(err, "dock fwd|aft|port|stbd|up|down <blocks> | dock turn <deg> | dock here", "dock usage")
 
+-- DEBUG drops the elevation: a bare 'debug' asks the autopilot (which
+-- refuses it in the air); 'debug confirm' is the mode itself.
+A.eq(cmdline.parse("debug").c, "debug", "debug is its own command")
+A.eq(cmdline.parse("debug").v, nil, "debug carries no mode")
+cmd = cmdline.parse("debug confirm")
+A.eq(cmd.c, "mode", "debug confirm sets the mode")
+A.eq(cmd.v, "DEBUG", "debug confirm is DEBUG")
+none, err = cmdline.parse("debug now")
+A.eq(none, nil, "any other second word is refused")
+A.eq(err, "debug | debug confirm", "debug usage")
+
+-- A leg's Y is kept inside the world's heights.
+A.eq(n:resolve({ x = 0, z = 0, y = 1e6 }).y, nav.Y_MAX, "a leg above the world is clamped to Y_MAX")
+A.eq(n:resolve({ x = 0, z = 0, y = -1e6 }).y, nav.Y_MIN, "a leg below the world is clamped to Y_MIN")
+
 -- Help pages: a 19-row terminal shows 15 help lines at a time.
 local page_cmd, page = cmdline.parse("help 2")
 A.eq(page_cmd, "help", "help with a page")

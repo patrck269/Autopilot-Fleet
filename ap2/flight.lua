@@ -8,6 +8,7 @@ local autopilot = require("ap2.autopilot")
 local store = require("ap2.store")
 local cmdline = require("ap2.cmdline")
 local recorder = require("ap2.recorder")
+local guard = require("ap2.guard")
 
 local M = {}
 
@@ -45,7 +46,8 @@ function M.run(cfg, opts)
     print("RCS layout from the last RCS check is in use")
   end
 
-  -- 1. Required modems and peripherals. Nothing is driven until all are present.
+  -- 1. Required modems and APIs. Controllers that are missing are flown
+  --    without (the bank reports them); nothing is driven until this passes.
   while true do
     local errors
     errors, warnings = checks.flight(cfg, env, opts.role)
@@ -61,7 +63,9 @@ function M.run(cfg, opts)
   end
 
   local devices = {}
-  for id, c in pairs(cfg.controllers) do devices[id] = P.wrap(c.name) end
+  for id, c in pairs(cfg.controllers) do
+    devices[id] = checks.motor_ok(cfg, P, id) and P.wrap(c.name) or nil
+  end
   local bank = actuators.new(cfg, devices)
   bank:seed()
   local tel = telemetry.new(cfg, { ship = ship, aero = aero, clock = os.clock })
@@ -79,7 +83,9 @@ function M.run(cfg, opts)
   if lift > 0 then
     -- Seed the hover from the elevation only without a saved calibration: a
     -- ship that was not ticking leaves it wherever a wound-up loop put it.
-    if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) then ap.alt:seed_from_hover(lift, last_s.rho) end
+    if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) and not bank:group_lost("lift") then
+      ap.alt:seed_from_hover(lift, last_s.rho)
+    end
     ap.tgt.alt = util.round(last_s.y)
     ap:engage("HOVER", last_s)
   end
@@ -152,6 +158,8 @@ function M.run(cfg, opts)
   local function handle(msg, from)
     if type(msg) ~= "table" then return end
     if msg.ship and ship_id and msg.ship ~= ship_id then return end
+    -- Over rednet only commands addressed to this ship are taken.
+    if type(from) == "number" and not (ship_id ~= nil and msg.ship == ship_id) then return end
     local ok, text
     if REC[msg.c] then
       if msg.c == "rec_on" then
@@ -208,6 +216,7 @@ function M.run(cfg, opts)
       if h then h.close() end
       fs.delete(hc.inbox)
       host_seen = now
+      if fs.exists(hc.log) and fs.getSize(hc.log) > hc.log_max then fs.delete(hc.log) end
       local log = fs.open(hc.log, "a")
       for line in text:gmatch("[^\r\n]+") do
         local cmd, err = cmdline.parse(line)
@@ -224,12 +233,45 @@ function M.run(cfg, opts)
     if now - host_seen < hc.active then store.save(hc.status, host_snapshot(now)) end
   end
 
+  -- Periodic calibration save: nil when nothing changed, else whether the
+  -- save worked (a failed one is tried again next time).
+  local function save_cal()
+    local cur = ap:saved()
+    local function moved(a, b, tol)
+      if a == nil or b == nil then return a ~= b end
+      return math.abs(a - b) > tol * math.max(math.abs(b), 1e-9)
+    end
+    local st, st0 = cur.station or {}, last_saved.station or {}
+    if moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
+      or moved(cur.yaw_b, last_saved.yaw_b, 0.05) or cur.rcs_cap ~= last_saved.rcs_cap
+      or cur.thrust_cap ~= last_saved.thrust_cap
+      or moved(st.f, st0.f, 0.05) or moved(st.s, st0.s, 0.05)
+      or (cur.bow ~= nil) ~= (last_saved.bow ~= nil)
+      or (cur.bow and last_saved.bow and util.dot(cur.bow, last_saved.bow) < 0.9) then
+      if not store.save(cfg.cal_file, cur) then return false end
+      last_saved = cur
+      return true
+    end
+    return nil
+  end
+
+  local function crash_log(text)
+    pcall(function()
+      local h = fs.open(cfg.crash_file, "w")
+      if h then
+        h.write(text .. "\n")
+        h.close()
+      end
+    end)
+  end
+
   local function control()
     local period = cfg.loop_period
     local timer = os.startTimer(period)
     local last = os.clock()
     local save_at = os.clock() + 30
     local host_at = os.clock()
+    local watch = guard.watch(cfg.fault_reboot)
     while true do
       local ev, id = os.pullEvent("timer")
       if id == timer then
@@ -242,50 +284,73 @@ function M.run(cfg, opts)
           if now - t > 5 then others[id] = nil elseif id < me then locked = true end
         end
         bank.locked = locked
+        -- One control step. If telemetry or the autopilot fails, the ship is
+        -- held safely (hover lift, no thrust or RCS) and the step is retried;
+        -- after fault_reboot s of continuous failure the computer reboots.
+        local out
         local ok, s = pcall(tel.read)
         if ok then
           faults.telemetry = nil
           last_s = s
-          local out = ap:step(s, now, dt, bank)
-          for _, ch in ipairs(actuators.ORDER) do bank:set(ch, out[ch]) end
-          rec:sample(now, s, ap, bank)
+          local good, res = pcall(ap.step, ap, s, now, dt, bank)
+          if good then
+            faults.control = nil
+            out = res
+          else
+            if res == "Terminated" then error(res, 0) end
+            faults.control = "CONTROL ERROR: " .. tostring(res)
+            if ap.mode == "NAV" then pcall(ap.engage, ap, "HOVER", s) end
+          end
         else
+          if s == "Terminated" then error(s, 0) end
           faults.telemetry = "SHIP TELEMETRY: " .. tostring(s)
         end
+        if out then
+          watch:good()
+        else
+          local safe_ok, safe = pcall(ap.safe_out, ap, last_s)
+          out = safe_ok and type(safe) == "table" and safe or {}
+          if watch:bad(now) then
+            crash_log(string.format("%.1f control failed for %s s: %s", now, tostring(cfg.fault_reboot),
+              tostring(faults.control or faults.telemetry)))
+            os.reboot()
+          end
+        end
+        for _, ch in ipairs(actuators.ORDER) do bank:set(ch, out[ch]) end
+        if ok and not guard.call(faults, "rec", "RECORDER", rec.sample, rec, now, s, ap, bank) then
+          pcall(rec.stop, rec)
+        end
         if now - sent_at >= cfg.status_period then
-          link:send_status(status(now))
+          guard.call(faults, "status", "STATUS", function() link:send_status(status(now)) end)
           sent_at = now
         end
         if now >= host_at then
           host_at = now + cfg.host.poll
-          host_poll(now)
+          guard.call(faults, "host", "HOST INBOX", host_poll, now)
         end
         if reboot_at and now >= reboot_at then os.reboot() end
         if now >= save_at then
           save_at = now + 30
-          local cur = ap:saved()
-          local function moved(a, b, tol)
-            if a == nil or b == nil then return a ~= b end
-            return math.abs(a - b) > tol * math.max(math.abs(b), 1e-9)
-          end
-          local st, st0 = cur.station or {}, last_saved.station or {}
-          if moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
-            or moved(cur.yaw_b, last_saved.yaw_b, 0.05) or cur.rcs_cap ~= last_saved.rcs_cap
-            or cur.thrust_cap ~= last_saved.thrust_cap
-            or moved(st.f, st0.f, 0.05) or moved(st.s, st0.s, 0.05)
-            or (cur.bow ~= nil) ~= (last_saved.bow ~= nil)
-            or (cur.bow and last_saved.bow and util.dot(cur.bow, last_saved.bow) < 0.9) then
-            store.save(cfg.cal_file, cur)
-            last_saved = cur
-          end
+          local done, saved_ok = guard.call(faults, "save", "SAVE", save_cal)
+          if done and saved_ok == false then faults.save = "CALIBRATION SAVE FAILED" end
         end
       end
     end
   end
 
+  -- Writes the controllers. A failing write is reported and retried after a
+  -- tick, so one bad controller cannot spin this loop.
   local function writer()
     while true do
-      if bank:service(os.clock()) == nil then sleep(0.05) end
+      local ok, id = pcall(bank.service, bank, os.clock())
+      if not ok then
+        if id == "Terminated" then error(id, 0) end
+        faults.writer = "WRITER ERROR: " .. tostring(id)
+        sleep(0.05)
+      else
+        faults.writer = nil
+        if id == nil or bank.ch[id].fault then sleep(0.05) end
+      end
     end
   end
 
@@ -315,22 +380,24 @@ function M.run(cfg, opts)
       local ev = { os.pullEvent() }
       local kind, msg, from = link:parse(ev)
       if kind == "cmd" then
-        handle(msg, from)
+        guard.call(faults, "cmd", "COMMAND", handle, msg, from)
       elseif kind == "status" and from ~= "local" and type(from) == "number"
         and msg.ship ~= nil and msg.ship == ship_id then
         -- Another flight computer on this ship. Two writers would fight over
         -- every controller; the lower computer ID keeps control.
         others[from] = os.clock()
       elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then
-        for id, c in pairs(cfg.controllers) do
-          local present = P.isPresent(c.name)
-          if present and bank.ch[id].dev == nil then
-            bank:set_device(id, P.wrap(c.name))
-            bank:seed()
-          elseif not present and bank.ch[id].dev ~= nil then
-            bank:set_device(id, nil)
+        guard.call(faults, "periph", "PERIPHERALS", function()
+          for id, c in pairs(cfg.controllers) do
+            local present = checks.motor_ok(cfg, P, id)
+            if present and bank.ch[id].dev == nil then
+              bank:set_device(id, P.wrap(c.name))
+              bank:seed(id)
+            elseif not present and bank.ch[id].dev ~= nil then
+              bank:set_device(id, nil)
+            end
           end
-        end
+        end)
       end
     end
   end
@@ -419,8 +486,8 @@ function M.run(cfg, opts)
     end
   end
 
-  local tasks = { control, writer, gauge_poll, receiver }
-  if opts.terminal then tasks[#tasks + 1] = terminal end
+  local tasks = { control, writer, guard.forever("gauges", gauge_poll, cfg.crash_file), receiver }
+  if opts.terminal then tasks[#tasks + 1] = guard.forever("terminal", terminal, cfg.crash_file) end
   parallel.waitForAny(table.unpack(tasks))
 end
 

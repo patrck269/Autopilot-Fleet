@@ -1,8 +1,10 @@
 -- Tiny persistence for learned calibration and MFD layout (textutils format).
+-- A save goes to path .. ".tmp" first and is then moved over path, so a
+-- crash mid-save leaves either the old file or the new one in place.
 local M = {}
 
-function M.load(path)
-  if not fs or not fs.exists(path) then return nil end
+local function read(path)
+  if not fs.exists(path) then return nil end
   local h = fs.open(path, "r")
   if not h then return nil end
   local text = h.readAll()
@@ -12,13 +14,24 @@ function M.load(path)
   return nil
 end
 
+function M.load(path)
+  if not fs then return nil end
+  return read(path) or read(path .. ".tmp")
+end
+
 function M.save(path, value)
   if not fs then return false end
-  local h = fs.open(path, "w")
-  if not h then return false end
-  h.write(textutils.serialize(value))
-  h.close()
-  return true
+  local tmp = path .. ".tmp"
+  local ok, done = pcall(function()
+    local h = fs.open(tmp, "w")
+    if not h then return false end
+    h.write(textutils.serialize(value))
+    h.close()
+    if fs.exists(path) then fs.delete(path) end
+    fs.move(tmp, path)
+    return true
+  end)
+  return ok and done == true
 end
 
 return M

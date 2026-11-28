@@ -50,6 +50,7 @@ return {
   loop_period = 0.1,    -- control loop period, seconds
   status_period = 0.25, -- telemetry broadcast period, seconds
   gravity = 10,         -- VS gravity, m/s^2
+  fault_reboot = 5,     -- s of continuous control failure (safe hold meanwhile) before the computer reboots
 
   -- Rotation speed controller protection (see ap2/actuators.lua for how Create
   -- destroys them). Create breaks a controller above 128 flicker points; the
@@ -171,6 +172,7 @@ return {
     sway_engage = 0.5,    -- m/s
     sway_settle = 0.15,   -- m/s
     sway_lag = 1.0,       -- s: drift the props' current spin will still add (they spin down slowly)
+    sway_alert_time = 10, -- s of braking with the drift still growing before SIDEWAYS DRIFT GROWING shows
     turn_yield_drift = 0.5, -- m/s sideways (off target): the turn slows and the sideways force gets the RCS first
     turn_yield_rate = 3,  -- deg/s: turn rate cap while yielding
     turn_yield_speed = 2, -- m/s: only below this forward speed (turning in place; a cruise turn slides by design)
@@ -200,6 +202,7 @@ return {
     settle_time = 3,       -- s settled at a stop before the next leg starts
     max_legs = 20,
     max_points = 30,
+    max_range = 20000,     -- blocks: a leg further than this from the ship (or the previous leg) is refused
   },
 
   -- Station keeping (HOVER, NAV HOLD, DOCK): see ap2/station.lua.
@@ -227,10 +230,11 @@ return {
   rec = { every = 2, min_free = 100000 }, -- stops itself when the disk has less than min_free bytes
 
   -- Host inbox: commands in terminal syntax, one per line, written into this
-  -- computer's folder on the server host. Replies are appended to log; while
-  -- the inbox was used in the last 'active' s, a status snapshot is written
-  -- every 'poll' s.
-  host = { inbox = "/ap2_host.in", log = "/ap2_host.log", status = "/ap2_host.status", poll = 1, active = 900 },
+  -- computer's folder on the server host. Replies are appended to log (started
+  -- afresh once it is over log_max bytes); while the inbox was used in the last
+  -- 'active' s, a status snapshot is written every 'poll' s.
+  host = { inbox = "/ap2_host.in", log = "/ap2_host.log", status = "/ap2_host.status", poll = 1, active = 900,
+    log_max = 20000 },
 
   -- DEBUG mode RPM for every controller (written to the block as is).
   debug_rpm = 15,
@@ -250,4 +254,5 @@ return {
   rcs_off_file = "/ap2_rcs.off",  -- present while the helm steers (rcs off)
   nav_file = "/ap2_nav.dat",      -- waypoints and the stored route
   rec_file = "/ap2_rec.csv",      -- flight recorder output
+  crash_file = "/ap2_crash.log",  -- last error that stopped or restarted a task
 }

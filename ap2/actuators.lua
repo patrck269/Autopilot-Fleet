@@ -126,10 +126,11 @@ function M.new(cfg, devices)
 end
 
 -- Read the current targets so the first writes slew from where the ship is.
-function M:seed()
+-- only: seed just that channel (a controller that was attached again).
+function M:seed(only)
   for _, id in ipairs(M.ORDER) do
     local c = self.ch[id]
-    if c.dev and c.dev.getTargetSpeed then
+    if (only == nil or id == only) and c.dev and c.dev.getTargetSpeed then
       local ok, v = pcall(c.dev.getTargetSpeed)
       if ok and util.finite(v) then
         c.applied = util.round(v * c.sign)
@@ -139,10 +140,20 @@ function M:seed()
   end
 end
 
+-- A controller that is gone keeps its applied RPM: a cut wire leaves the
+-- block turning at its last target, so the props are modelled there.
 function M:set_device(id, dev)
   local c = self.ch[id]
   c.dev = dev
-  if dev == nil then c.applied = nil end
+  if dev == nil then c.fault = nil end
+end
+
+-- Is any controller of group name missing?
+function M:group_lost(name)
+  for _, id in ipairs(M.GROUPS[name]) do
+    if self.ch[id].dev == nil then return true end
+  end
+  return false
 end
 
 function M:set(id, rpm)
@@ -423,7 +434,8 @@ end
 function M:next_value(c, now, in_batch)
   if c.desired == nil or c.dev == nil then return nil end
   local have = c.applied
-  if self.urgent and c.desired == 0 and have ~= 0 then return 0 end
+  -- An emergency zero still due is written by the KILL pass in service().
+  if self.urgent and c.desired == 0 and have ~= 0 then return nil end
   if self.locked then return nil end
   if c.foreign_at and now - c.foreign_at < self.cfg.foreign_hold then return nil end
   local want = self:governed(c, now)
@@ -476,7 +488,7 @@ local function write(self, c, v, now)
     end
     self.since[#self.since + 1] = { id = c.id, grow = grow }
   else
-    c.applied = nil
+    -- The block kept its old target: slew on from there next time.
     c.fault = tostring(err)
   end
   return c.id
@@ -508,13 +520,22 @@ end
 -- setTargetSpeed runs on the server thread, so in game this call yields.
 function M:service(now)
   self:spin(now)
-  -- Emergency zeros first.
+  -- Emergency zeros first. A controller whose write fails is tried again
+  -- every 0.5 s while the others are zeroed and serviced.
   if self.urgent then
     for _, id in ipairs(M.ORDER) do
       local c = self.ch[id]
-      if c.dev and c.applied ~= 0 and c.desired == 0 then return write(self, c, 0, now) end
+      if c.dev and c.applied ~= 0 and c.desired == 0 and now - (c.kill_at or -math.huge) >= 0.5 then
+        c.kill_at = now
+        return write(self, c, 0, now)
+      end
     end
-    self.urgent = false
+    local due = false
+    for _, id in ipairs(M.ORDER) do
+      local c = self.ch[id]
+      if c.dev and c.applied ~= 0 and c.desired == 0 then due = true end
+    end
+    self.urgent = due
   end
 
   -- Check one controller per pass against what is on the block, so a change
@@ -601,7 +622,13 @@ function M:alerts(now)
   end
   for _, id in ipairs(M.ORDER) do
     local c = self.ch[id]
-    if c.dev == nil then list[#list + 1] = "MISSING " .. c.label end
+    if c.dev == nil then
+      if c.applied ~= nil then
+        list[#list + 1] = string.format("LOST %s AT %d RPM", c.label, util.round(c.applied))
+      else
+        list[#list + 1] = "MISSING " .. c.label
+      end
+    end
     if c.fault then list[#list + 1] = c.label .. " WRITE FAILED" end
     if c.held then list[#list + 1] = "STRESS LIMIT: " .. c.label .. " HELD" end
     if c.foreign_at and now - c.foreign_at < 30 then

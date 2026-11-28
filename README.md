@@ -37,7 +37,11 @@ The role can also be changed later in `ap2/config.lua`, or passed to the program
 | `command` | Command center | A modem for the link, plus advanced monitors |
 | `both` | One computer does both | Everything above except a separate link modem |
 
-At start-up each program checks every modem and peripheral it needs. Anything missing is listed on the terminal, and on the MFDs when they can be drawn. The flight computer writes nothing to the controllers until the list is clear, then starts on its own as soon as the missing device is attached.
+At start-up each program checks every modem and peripheral it needs. Anything missing is listed on the terminal, and on the MFDs when they can be drawn. The flight computer needs the CC:VS ship API and a wired modem; until both are there it writes nothing, then starts on its own as soon as the missing device is attached. A missing controller, speedometer or stressometer does not stop it: it flies with the controllers that are there and shows "MISSING <controller>" (or "LOST <controller> AT <rpm> RPM" for one that drops off in flight, modelled at its last RPM) and "ENGINE GAUGE READ FAILED". A controller that comes back is picked up again. The command center runs on the terminal alone if no monitor is found.
+
+A Lua error does not stop either program. A failed control step holds the ship (elevation at the hover RPM, rear thrust and RCS at 0), shows the error, and is retried every step; after `fault_reboot` (5) s of continuous failure the computer reboots. Any task that stops is restarted after 1 s. The last such error is in `/ap2_crash.log`. Saves go to a `.tmp` file first and are moved into place, so a crash mid-save cannot corrupt the calibration, waypoints or MFD layout.
+
+Rednet commands must carry the ship's ID (`ship`); a command center that is not on the ship sends the ID from the status it shows.
 
 Before the first flight, check controller direction with DEBUG (every prop at +15 RPM): positive RPM must pull on all four RCS corners and push the rear thrusters forward. A controller that turns backwards gets `sign = -1`. Then run `rcs check` once in a hover (below): DEBUG shows which way each corner pulls, but not *where* each controller sits.
 
@@ -82,7 +86,7 @@ The sideways brake never gives up. If a drift grows while it brakes, the bow axi
 
 If the flight computer reboots while the elevation is spinning, it takes over in HOVER at the current altitude (NAV never resumes on its own). If the ship stops being simulated (its chunk not ticking: position and velocity repeat exactly for 1 s), control and learning pause with "SHIP NOT MOVING (CHUNK NOT TICKING?): CONTROL PAUSED": the elevation waits at the believed hover RPM and the rear thrust and RCS rest.
 
-Commands can also be written from the server host into `ap2_host.in` in the flight computer's folder; replies go to `ap2_host.log` and a status snapshot to `ap2_host.status` (`python tools/ap2_host.py <folder> send "<command>"`).
+Commands can also be written from the server host into `ap2_host.in` in the flight computer's folder; replies go to `ap2_host.log` (started afresh past `host.log_max` bytes) and a status snapshot to `ap2_host.status` (`python tools/ap2_host.py <folder> send "<command>"`; `send` refuses to overwrite a command file the computer has not taken within 3 s).
 
 ## MFDs
 
@@ -151,9 +155,14 @@ lua tests/test_flight.lua
 lua tests/test_install.lua
 lua tests/test_mfd.lua
 lua tests/test_nav.lua
+lua tests/test_actuators.lua
+lua tests/test_store.lua
+lua tests/test_guard.lua
 python tests/cc/run.py <path to CraftOS-PC_console.exe>
 ```
 
 `tests/test_flight.lua` flies the real control modules against `tests/world.lua`, a hull model with the Clockwork thrust law, air density, drag, RCS yaw, thrust misalignment, nose dip, prop lag, ground contact, and Create's flicker score. It checks liftoff, climbing and holding at several heights from wrong calibrations, cruise to 30 m/s within 15 s, the 35 m/s cap, reverse-thrust braking, heading hold, the pitch limit, KILL, and noisy telemetry. Cases 26–44 check `rcs off`, reverse cruise, closed-loop altitude, NAV (translation, climb first, descend last, routes, arrival braking, holding while turning), docking moves, station keeping within 0.5 blocks with write delays, gusts and wrong strengths, saved station strengths, density scaling, and pausing on a frozen ship. `tests/test_nav.lua` checks the `goto`/`wp`/`route`/`rec`/`dock`/`help` parser and NAV state.
 
-`tests/cc/run.py` boots the real `startup.lua` in [CraftOS-PC](https://www.craftos-pc.cc) with fake Create peripherals and monitors. It presses MFD buttons, types terminal and keypad commands, sends rednet commands (including one for another ship), and checks the missing-peripheral path.
+`tests/test_actuators.lua` checks KILL with a controller whose writes fail, slewing on after a failed write, and a controller lost in flight. `tests/test_store.lua` checks the atomic saves and `tests/test_guard.lua` the error isolation.
+
+`tests/cc/run.py` boots the real `startup.lua` in [CraftOS-PC](https://www.craftos-pc.cc) with fake Create peripherals and monitors. It presses MFD buttons, types terminal and keypad commands, sends rednet commands (including one for another ship and one without a ship ID), flies a NAV leg, DOCK move and host inbox, and checks the missing-peripheral path and faults: an elevation controller missing at boot, a telemetry failure in cruise, a monitor that fails to draw, and every monitor detached.

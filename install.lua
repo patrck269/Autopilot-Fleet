@@ -14,6 +14,7 @@ local FILES = {
   "ap2/command.lua",
   "ap2/config.lua",
   "ap2/flight.lua",
+  "ap2/guard.lua",
   "ap2/heading.lua",
   "ap2/link.lua",
   "ap2/mfd.lua",

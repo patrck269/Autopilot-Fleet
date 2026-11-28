@@ -15,6 +15,9 @@ Prints:
   HDG_AFTER_PUSHER <share> share of heading corrections starting in HOVER with
                            a rear thrust RPM change in the 2 s before
   HDG_AFTER_LIFT <share>   the same for any elevation RPM change
+  FROZEN_ROWS <count>      rows whose x, y, z, vx, vy, vz all equal the row
+                           before (the ship was not ticking); PHANTOM_VELOCITY
+                           ignores them
 """
 import csv
 import math
@@ -46,12 +49,20 @@ def load(path):
     return [r for r in rows if r["t"] is not None]
 
 
+FROZEN_COLS = ("x", "y", "z", "vx", "vy", "vz")
+
+
+def frozen(rows, i):
+    """Row i repeats the previous row's position and velocity exactly."""
+    return i > 0 and all(rows[i][k] == rows[i - 1][k] for k in FROZEN_COLS)
+
+
 def phantom(rows, still=0.2, gap=0.5, span=5.0):
     run_start = None
     for i in range(1, len(rows) - 1):
         a, b, c = rows[i - 1], rows[i], rows[i + 1]
         dt = c["t"] - a["t"]
-        if dt <= 0 or None in (a["x"], a["z"], c["x"], c["z"], b["vx"], b["vz"]):
+        if dt <= 0 or frozen(rows, i) or None in (a["x"], a["z"], c["x"], c["z"], b["vx"], b["vz"]):
             run_start = None
             continue
         pos = math.hypot(c["x"] - a["x"], c["z"] - a["z"]) / dt
@@ -140,6 +151,7 @@ def main():
     print("HDG_P2P " + fmt(worst_p2p(rows, lambda r: r["mode"] == "HOVER", "tgt_brg", hdg_err, settled=2.0)))
     print("HDG_AFTER_PUSHER " + fmt(after(rows, PUSHERS)))
     print("HDG_AFTER_LIFT " + fmt(after(rows, LIFT)))
+    print("FROZEN_ROWS " + str(sum(1 for i in range(len(rows)) if frozen(rows, i))))
 
 
 if __name__ == "__main__":

@@ -407,14 +407,23 @@ for _, case in ipairs({ { "90 deg off", { x = 0, y = 0, z = -1 } }, { "180 deg o
     local a = math.rad(sim.w.psi)
     return sim.w.vx * math.cos(a) + sim.w.vz * math.sin(a)
   end
-  local worst = 0
-  sim.run(90, function(s2)
+  local worst, growing = 0, false
+  sim.run(90, function(s2, s)
     local stb = s2.w.cmd.bow_stbd > 0 and s2.w.cmd.stern_stbd > 0
     local prt = s2.w.cmd.bow_port > 0 and s2.w.cmd.stern_port > 0
     local side = stb and 1 or (prt and -1 or 0)
     if side ~= 0 and side ~= last then switches = switches + 1; last = side end
     worst = math.max(worst, math.abs(true_side()))
+    for _, a in ipairs(s2.ap:alerts(s, s2.w.t)) do
+      if a:find("SIDEWAYS DRIFT GROWING", 1, true) then growing = true end
+    end
   end)
+  -- A brake that pushes the wrong way is reported; one that works is not.
+  if case[1] == "180 deg off" then
+    check(growing, case[1] .. ": SIDEWAYS DRIFT GROWING is shown while the brake pushes the wrong way")
+  else
+    check(not growing, case[1] .. ": no SIDEWAYS DRIFT GROWING while the brake works")
+  end
   -- 90 deg off: the drift shows up as fore/aft, the rear thrusters brake it
   -- and reveal the bow. 180 deg off: a sideways drift can't reveal it and
   -- the brake pushes the wrong way until a cruise shows the bow (the guard
@@ -978,8 +987,8 @@ for _, case in ipairs({
   end)
   check(wx < 0.5 and wz < 0.5 and wy < 0.5, case[1] .. ": held within 0.5 blocks for 2 minutes",
     string.format("x %.2f z %.2f y %.2f", wx, wz, wy))
-  local score, id = sim.w.peak_flicker()
-  check(score < 128, case[1] .. ": bearing flicker stays below destruction threshold", tostring(id) .. ": " .. score)
+  local score = sim.w.peak_flicker()
+  check(score <= 60, case[1] .. ": flicker at or under 60", "peak " .. score)
 end
 
 print("40. Station keeping after a reboot keeps the learned strengths")
@@ -1112,6 +1121,182 @@ do
   sim.run(30, function(_, s) lo, hi = math.min(lo, s.y), math.max(hi, s.y) end)
   check(hi - 200 < 2 and 200 - lo < 2, "ticking again, altitude stays within 2 blocks",
     string.format("%.2f..%.2f", lo, hi))
+end
+
+print("45. Safe hold: the RPM a failed or frozen step falls back to")
+do
+  local sim = nav_hull()
+  local function rcs_zero(out)
+    for _, id in ipairs({ "bow_port", "bow_stbd", "stern_port", "stern_stbd" }) do
+      if out[id] ~= 0 then return false end
+    end
+    return true
+  end
+  local out = sim.ap:safe_out(sim.s)
+  local hover = util.round(util.clamp(sim.ap.alt:hover_rpm(sim.s.rho), 0, CFG.controllers.lift.cap))
+  check(out.lift == hover and out.thrust == 0 and rcs_zero(out), "HOVER: elevation at the hover RPM, the rest 0",
+    string.format("lift %s (hover %d), thrust %s", tostring(out.lift), hover, tostring(out.thrust)))
+  sim.cmd("mode", "STBY")
+  out = sim.ap:safe_out(sim.s)
+  check(out.lift == nil and out.thrust == 0 and rcs_zero(out), "STBY: elevation left alone, the rest 0",
+    "lift " .. tostring(out.lift))
+  sim.cmd("mode", "KILL")
+  out = sim.ap:safe_out(sim.s)
+  local n = 0
+  for _, v in pairs(out) do if v == 0 then n = n + 1 end end
+  check(n == 6, "KILL: all six controllers 0", n .. " at 0")
+end
+
+print("46. A controller lost in flight: the rest fly on, nothing is learned from it")
+do
+  -- A lost controller either stays at its last RPM (a cut network line leaves
+  -- the block turning) or its props stop (the block destroyed). The model
+  -- keeps the last RPM either way, so learning from the group must stop.
+  for _, case in ipairs({ { "rear thrust lost", false }, { "rear thrust destroyed", true } }) do
+    local sim = nav_hull()
+    sim.cmd("spd", 20)
+    sim.cmd("mode", "CRUISE")
+    sim.run(60)
+    local A0, worst = sim.ap.spd.A, 0
+    sim.bank:set_device("thrust", nil)
+    if case[2] then sim.w.queue[#sim.w.queue + 1] = { at = sim.w.ticks, id = "thrust", v = 0 } end
+    sim.run(60, function(_, s) worst = math.max(worst, math.abs(util.wrap180(s.hdg))) end)
+    check(sim.ap.lost.thrust, case[1] .. ": the rear thrust group is reported lost")
+    check(math.abs(sim.ap.spd.A / A0 - 1) < 0.05, case[1] .. " at 20 m/s: its strength is not relearned",
+      string.format("A %.2f -> %.2f", A0, sim.ap.spd.A))
+    check(worst < HDG_CRUISE, case[1] .. ": heading held", string.format("worst %.2f deg", worst))
+  end
+
+  local sim = nav_hull()
+  sim.run(40)
+  local k0, y0 = sim.ap.alt.k, sim.s.y
+  sim.bank:set_device("lift", nil)
+  local far = 0
+  sim.run(60, function(_, s) far = math.max(far, math.abs(s.y - y0)) end)
+  check(sim.ap.lost.lift, "the elevation is reported lost")
+  -- One elevation controller here: nothing is left to correct the height. At
+  -- its last RPM the hull bobs about the height where the thinning air
+  -- balances it (undamped, about 2 blocks), and must not climb or fall away.
+  check(far < 3, "elevation lost in HOVER: altitude within 3 blocks for 60 s", string.format("%.2f blocks", far))
+  check(math.abs(sim.ap.alt.k / k0 - 1) < 0.02, "elevation lost: the hover calibration is not relearned",
+    string.format("k x%.3f", sim.ap.alt.k / k0))
+
+  -- Its props stopped: the hull falls, and the fall must not teach the hover.
+  sim = nav_hull()
+  sim.run(40)
+  k0 = sim.ap.alt.k
+  sim.bank:set_device("lift", nil)
+  sim.w.queue[#sim.w.queue + 1] = { at = sim.w.ticks, id = "lift", v = 0 }
+  sim.run(3)
+  check(math.abs(sim.ap.alt.k / k0 - 1) < 0.02, "elevation destroyed: the fall does not teach the hover",
+    string.format("k x%.3f", sim.ap.alt.k / k0))
+end
+
+print("47. Saved station strengths follow the RPM caps; rcs reset forgets the sideways one")
+do
+  -- Saved at half of today's caps: four times the strength now.
+  local sim = plant.new({ y = 200, lift = 900, psi = 0,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 }, A = 1, Dn = 0.01,
+      thrust_cap = CFG.controllers.thrust.cap / 2, rcs_cap = CFG.controllers.bow_port.cap / 2,
+      station = { f = 4, s = 1 } } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  local first
+  sim.run(30, function(s2) if not first and s2.ap.station.abs then first = { f = s2.ap.station.abs.f, s = s2.ap.station.abs.s } end end)
+  check(first and math.abs(first.f - 16) < 0.1 and math.abs(first.s - 4) < 0.1,
+    "the first held step uses 4x the saved strengths",
+    first and string.format("f %.2f s %.2f", first.f, first.s) or "never held")
+  local gain_f = sim.ap.station.gain.f
+  sim.cmd("rcs_reset")
+  check(sim.ap.station.gain.s == 1, "rcs reset: the sideways gain starts again from 1", tostring(sim.ap.station.gain.s))
+  check(sim.ap.station.gain.f == gain_f, "rcs reset keeps the fore/aft gain")
+end
+
+print("48. A corrupt saved bow axis is ignored")
+for _, case in ipairs({ { "x only", { x = 1 } }, { "zero length", { x = 0, y = 0, z = 0 } },
+  { "not a number", { x = 0 / 0, y = 0, z = 0 } }, { "too long", { x = 2, y = 0, z = 0 } } }) do
+  local ok, err = pcall(function()
+    local sim = plant.new({ y = 200, lift = 900, saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = case[2] } })
+    sim.cmd("alt", 200)
+    sim.cmd("mode", "HOVER")
+    sim.run(5)
+    check(sim.ap.bow_learned == false, case[1] .. ": the bow is not counted as learned")
+    check(util.dot(sim.tel.forward, CFG.frame.forward) > 0.99, case[1] .. ": the configured bow is used",
+      util.axis_name(sim.tel.forward))
+  end)
+  check(ok, case[1] .. ": starts without error", tostring(err))
+end
+
+print("49. NAV bounds: heights clamped, far legs refused")
+do
+  local sim = nav_hull()
+  local x0, z0 = sim.s.x, sim.s.z
+  local ok, text = sim.ap:command({ c = "goto", v = { x = x0 + 10, z = z0, y = 1e6 } }, sim.s)
+  check(ok and sim.ap.nav.active[1].y == 2000, "goto Y 1e6 flies to Y 2000",
+    tostring(text) .. ", y " .. tostring(sim.ap.nav.active and sim.ap.nav.active[1].y))
+  sim.cmd("mode", "HOVER")
+  ok, text = sim.ap:command({ c = "goto", v = { x = x0 + 30000, z = z0 } }, sim.s)
+  check(not ok and text:find("limit 20000", 1, true) ~= nil, "a point 30000 blocks away is refused", tostring(text))
+  check(sim.ap.mode == "HOVER", "and the hull keeps hovering", sim.ap.mode)
+  sim.cmd("route_add", { x = x0 + 15000, z = z0 })
+  sim.cmd("route_add", { x = x0 - 10000, z = z0 })
+  ok, text = sim.ap:command({ c = "route_go" }, sim.s)
+  check(not ok and text:find("leg 2", 1, true) ~= nil, "a route hop over the limit is refused", tostring(text))
+  sim.cmd("alt", -1e6)
+  check(sim.ap.tgt.alt == -64, "alt below the world is clamped to -64", tostring(sim.ap.tgt.alt))
+end
+
+print("50. debug in the air needs 'debug confirm'")
+do
+  local sim = nav_hull()
+  local ok, text = sim.ap:command({ c = "debug" }, sim.s)
+  check(not ok and text:find("debug confirm", 1, true) ~= nil, "HOVER at Y 200: debug is refused", tostring(text))
+  check(sim.ap.mode == "HOVER", "and the mode stays HOVER", sim.ap.mode)
+  local ground = plant.new({ hover_rpm_sea = 900 })
+  ground.run(1)
+  ok, text = ground.ap:command({ c = "debug" }, ground.s)
+  check(ok and ground.ap.mode == "DEBUG", "on the ground with the elevation at 0: debug sets DEBUG",
+    tostring(text) .. ", mode " .. ground.ap.mode)
+end
+
+print("51. A saved bow axis stays put through gusty turns")
+-- Gusts and a turn pair that slides the hull put force along other axes
+-- than the rear thrust's: the bow learner must not vote the saved axis away.
+do
+  math.randomseed(13)
+  local X = { x = 1, y = 0, z = 0 }
+  -- (turn_slide as in case 41: about a fifth of this RCS's full sideways push.)
+  local sim = plant.new({ y = 200, lift = 900, psi = 0, gust = 0.3, turn_slide = 0.15,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = X } })
+  sim.cmd("alt", 200)
+  sim.cmd("brg", 0)
+  sim.cmd("spd", 20)
+  sim.cmd("mode", "CRUISE")
+  local worst = 1
+  local function hook(s2) worst = math.min(worst, util.dot(s2.tel.forward, X)) end
+  sim.run(20, hook)
+  for i = 1, 4 do
+    sim.cmd("brg", (i * 90) % 360)
+    sim.run(40, hook)
+  end
+  check(worst > 0.99, "the bow stays +X for 180 s of turns", string.format("worst dot %.3f, now %s", worst,
+    util.axis_name(sim.tel.forward)))
+end
+
+print("52. Station keeping at the engine's stress limit")
+-- Hovering at 150 costs about 115000 of these 150000 SU: every write near
+-- the limit costs extra flicker.
+do
+  math.randomseed(3)
+  local sim = plant.new({ y = 150, rpm = { lift = 958 }, psi = 30, gust = 0.1,
+    stress = { capacity = 150000, lift = 120, thrust = 60, rcs = 30 },
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } } })
+  sim.cmd("alt", 150)
+  sim.cmd("brg", 30)
+  sim.cmd("mode", "HOVER")
+  sim.run(120)
+  check(sim.w.toggles == 0, "engine never overstressed", sim.w.toggles .. " switches")
+  check(sim.peak_flicker() <= 60, "flicker at or under 60", "peak " .. sim.peak_flicker())
 end
 
 print(failures == 0 and "ALL FLIGHT CHECKS PASSED" or (failures .. " FLIGHT CHECK(S) FAILED"))

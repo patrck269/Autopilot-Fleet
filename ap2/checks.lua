@@ -37,12 +37,18 @@ function M.modems(P)
   return found
 end
 
-local function device(P, errors, label, name, wanted)
+local function device(P, list, label, name, wanted)
   if not P.isPresent(name) then
-    errors[#errors + 1] = "Missing " .. label .. " (" .. name .. ")"
+    list[#list + 1] = "Missing " .. label .. " (" .. name .. ")"
   elseif not has_type(P, name, wanted) then
-    errors[#errors + 1] = label .. " (" .. name .. ") is a " .. tostring(P.getType(name)) .. ", expected " .. wanted
+    list[#list + 1] = label .. " (" .. name .. ") is a " .. tostring(P.getType(name)) .. ", expected " .. wanted
   end
+end
+
+-- Is controller id present and a rotation speed controller?
+function M.motor_ok(cfg, P, id)
+  local name = cfg.controllers[id].name
+  return P.isPresent(name) and has_type(P, name, TYPES.rsc)
 end
 
 -- env = { peripheral = P, ship = ship API or nil, aero = aero API or nil }
@@ -62,13 +68,18 @@ function M.flight(cfg, env, role)
   if role == "flight" and #modems.wired + #modems.wireless == 0 then
     errors[#errors + 1] = "No modem for the command center link (wired or wireless)"
   end
+  -- The program flies with the controllers that are there; a missing one is
+  -- reported by the bank (MISSING / LOST alerts).
   local ids = { "thrust", "lift", "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
   for _, id in ipairs(ids) do
     local c = cfg.controllers[id]
-    device(P, errors, c.label, c.name, TYPES.rsc)
+    if P.isPresent(c.name) and not M.motor_ok(cfg, P, id) then
+      warnings[#warnings + 1] = c.label .. " (" .. c.name .. ") is a " .. tostring(P.getType(c.name)) .. ", expected " .. TYPES.rsc
+    end
   end
-  device(P, errors, "Speedometer (main engine speed)", cfg.speedometer, TYPES.speedometer)
-  device(P, errors, "Stressometer (main engine stress)", cfg.stressometer, TYPES.stressometer)
+  -- Without the gauges the flight loop reports ENGINE GAUGE READ FAILED.
+  device(P, warnings, "Speedometer (main engine speed)", cfg.speedometer, TYPES.speedometer)
+  device(P, warnings, "Stressometer (main engine stress)", cfg.stressometer, TYPES.stressometer)
   return errors, warnings
 end
 
@@ -141,7 +152,7 @@ function M.command(cfg, env, role)
     end
   end
   if #names == 0 then
-    errors[#errors + 1] = "No MFD monitors found"
+    warnings[#warnings + 1] = "No MFD monitors found: terminal only"
   end
   return errors, warnings, names
 end

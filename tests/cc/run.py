@@ -1,7 +1,7 @@
 """Run the CraftOS-PC smoke scenarios.
 
 Usage: python tests/cc/run.py <path to CraftOS-PC_console.exe> [scenario ...]
-Scenarios: both, missing, flight (default: all). Each stages the repo into a throwaway
+Scenarios: both, missing, flight, nav, fault (default: all). Each stages the repo into a throwaway
 CraftOS data directory with tests/cc/harness.lua as startup.lua, runs the
 emulator headless, and prints /report.txt.
 """
@@ -27,7 +27,7 @@ def run(exe: str, scenario: str) -> bool:
     try:
         proc = subprocess.run(
             [exe, "--headless", "--directory", str(data), "--id", "5"],
-            capture_output=True, text=True, timeout=240,
+            capture_output=True, text=True, timeout=700,
             cwd=str(pathlib.Path(exe).parent),
         )
         out = proc.stdout
@@ -50,7 +50,7 @@ def run(exe: str, scenario: str) -> bool:
 
 def main() -> int:
     exe = sys.argv[1]
-    scenarios = sys.argv[2:] or ["both", "missing", "flight"]
+    scenarios = sys.argv[2:] or ["both", "missing", "flight", "nav", "fault"]
     results = [run(exe, s) for s in scenarios]
     return 0 if all(results) else 1
 

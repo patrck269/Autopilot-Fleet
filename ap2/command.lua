@@ -54,19 +54,29 @@ function M.run(cfg, opts)
     wait_peripheral()
   end
 
+  -- Pages per monitor name, kept for monitors that are gone for now, so one
+  -- that comes back gets its pages back.
+  local layout = store.load(cfg.mfd_file) or {}
   local mgr
   local function build()
+    if mgr then
+      for name, s in pairs(mgr:layout_state()) do layout[name] = s end
+    end
     local displays = {}
     for _, name in ipairs(names) do
       local mon = P.wrap(name)
-      mon.setTextScale(cfg.monitor_scale)
-      mon.setBackgroundColor(colors.black)
-      mon.clear()
-      local w, h = mon.getSize()
-      displays[#displays + 1] = { name = name, mon = mon, w = w, h = h }
+      local ok, w, h = false, nil, nil
+      if mon then
+        ok, w, h = pcall(function()
+          mon.setTextScale(cfg.monitor_scale)
+          mon.setBackgroundColor(colors.black)
+          mon.clear()
+          return mon.getSize()
+        end)
+      end
+      if ok then displays[#displays + 1] = { name = name, mon = mon, w = w, h = h } end
     end
-    local saved = mgr and mgr:layout_state() or store.load(cfg.mfd_file)
-    mgr = mfd.new(displays, pages.LIST, saved)
+    mgr = mfd.new(displays, pages.LIST, layout)
   end
   build()
 
@@ -87,9 +97,34 @@ function M.run(cfg, opts)
       return false
     end
     seq = seq + 1
-    link:send_command({ c = c, v = v, seq = seq, ship = own_ship }, flight_id)
+    -- A command center off the ship addresses the ship whose status it shows.
+    link:send_command({ c = c, v = v, seq = seq, ship = own_ship or (ctx.st and ctx.st.ship) }, flight_id)
     ctx.reply = "sent " .. c .. ((v ~= nil and type(v) ~= "table") and (" " .. tostring(v)) or "")
     return true
+  end
+
+  -- Peripherals changed: check again and rebuild the MFDs (none is fine).
+  local function rescan()
+    local errs, warns, found = checks.command(cfg, env, opts.role)
+    ctx.local_errors, ctx.local_warnings, warnings = errs, warns, warns
+    names = found
+    build()
+  end
+
+  -- MFD drawing and touches: a monitor that fails (detached mid-draw, say) is
+  -- reported and the displays are rebuilt, at most once per 2 s.
+  local last_rescan = -math.huge
+  local function display(fn, ...)
+    local ok, res = pcall(fn, ...)
+    if ok then return res end
+    if res == "Terminated" then error(res, 0) end
+    ctx.reply = "DISPLAY ERROR: " .. tostring(res)
+    if os.clock() - last_rescan >= 2 then
+      last_rescan = os.clock()
+      local rok, rerr = pcall(rescan)
+      if not rok and rerr == "Terminated" then error(rerr, 0) end
+    end
+    return nil
   end
 
   local prompt = cmdline.prompt()
@@ -182,26 +217,27 @@ function M.run(cfg, opts)
       ctx.reply = (msg.ok and "" or "REJECTED: ") .. tostring(msg.text)
     elseif ev[1] == "timer" and ev[2] == redraw then
       redraw = os.startTimer(0.2)
-      mgr:draw_all(ctx)
+      display(function() mgr:draw_all(ctx) end)
       if ctx.now - term_at >= 0.5 then
         term_at = ctx.now
         draw_terminal()
       end
     elseif ev[1] == "monitor_touch" then
-      local changed = mgr:touch(ev[2], ev[3], ev[4], ctx)
-      if changed == "layout" then store.save(cfg.mfd_file, mgr:layout_state()) end
-      if changed then mgr:draw_all(ctx) end
+      display(function()
+        local changed = mgr:touch(ev[2], ev[3], ev[4], ctx)
+        if changed == "layout" then store.save(cfg.mfd_file, mgr:layout_state()) end
+        if changed then mgr:draw_all(ctx) end
+      end)
     elseif ev[1] == "monitor_resize" then
-      build()
-      mgr:draw_all(ctx)
-    elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then
-      local errs, warns, found = checks.command(cfg, env, opts.role)
-      ctx.local_errors, ctx.local_warnings, warnings = errs, warns, warns
-      if #found > 0 then
-        names = found
+      display(function()
         build()
         mgr:draw_all(ctx)
-      end
+      end)
+    elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then
+      display(function()
+        rescan()
+        mgr:draw_all(ctx)
+      end)
     elseif help_top and (ev[1] == "mouse_scroll"
       or (ev[1] == "key" and (ev[2] == keys.up or ev[2] == keys.down or ev[2] == keys.pageUp or ev[2] == keys.pageDown))) then
       local size = help_size()

@@ -31,6 +31,8 @@ local DEG = 180 / math.pi
 local CATCH = 2
 
 M.NAME_ERROR = "waypoint names: a letter, then letters, digits, - or _ (max 12)"
+-- World heights a leg, 'alt' or a dock move may ask for.
+M.Y_MIN, M.Y_MAX = -64, 2000
 
 function M.valid_name(name)
   return type(name) == "string" and #name <= 12 and name:match("^[a-z][a-z0-9_-]*$") ~= nil
@@ -47,7 +49,8 @@ local function clean(t, name)
     return nil
   end
   if name ~= nil and not M.valid_name(name) then return nil end
-  return { x = t.x, z = t.z, y = t.y, brg = t.brg and t.brg % 360 or nil, name = name }
+  local y = t.y and util.clamp(t.y, M.Y_MIN, M.Y_MAX) or nil
+  return { x = t.x, z = t.z, y = y, brg = t.brg and t.brg % 360 or nil, name = name }
 end
 
 local function copy(leg)

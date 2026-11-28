@@ -28,6 +28,12 @@ end
 
 local cfg = dofile("/ap2/config.lua")
 local W = dofile("/tests/world.lua")
+if scenario == "nav" or scenario == "fault" then
+  -- NAV needs a confirmed bow axis: start from a saved calibration.
+  local h = fs.open("/ap2_cal.dat", "w")
+  h.write(textutils.serialize({ k = cfg.gravity / (W.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } }))
+  h.close()
+end
 local mfd = require("ap2.mfd")
 local w = W.new(cfg.controllers, { hover_rpm_sea = 900 }, cfg.gravity)
 _G.ship = w.ship
@@ -123,6 +129,9 @@ local held_back = {}
 if scenario == "missing" then
   held_back[cfg.controllers.lift.name] = true
   held_back.back = true -- the wired modem
+end
+if scenario == "fault" then
+  held_back[cfg.controllers.lift.name] = true
 end
 
 local function visible(name)
@@ -305,20 +314,49 @@ local function both_script()
   dump("after kill")
 end
 
+-- The command center draws into this window, so the terminal can be read.
+local tw, th = term.getSize()
+local twin = window.create(term.current(), 1, 1, tw, th)
+term.redirect(twin)
+local function term_text()
+  local rows = {}
+  for y = 1, th do rows[y] = (twin.getLine(y)) end
+  return table.concat(rows, "\n")
+end
+local function term_shows(text)
+  return term_text():find(text, 1, true) ~= nil
+end
+
+-- Wait up to seconds for cond() to hold; returns the time it took or nil.
+local function wait_for(cond, seconds)
+  local t0 = os.clock()
+  while os.clock() - t0 < seconds do
+    if cond() then return os.clock() - t0 end
+    sleep(0.25)
+  end
+  return nil
+end
+
 local function missing_script()
   sleep(3)
   local function either(text) return shows("monitor_4", text) or shows("monitor_5", text) end
   check(either("START-UP FAILED"), "monitors show the flight start-up failure")
   check(either("No wired modem"), "the missing wired modem is reported")
-  check(either("Missing RSC16 ELEV"), "the missing elevation controller is named")
+  check(not either("Missing RSC16 ELEV"), "a missing controller does not stop the start-up")
   check(w.writes == 0, "nothing is written to the controllers", w.writes)
   dump("missing")
-  held_back = {}
+  held_back.back = nil
   os.queueEvent("peripheral", "back")
-  os.queueEvent("peripheral", cfg.controllers.lift.name)
-  sleep(3)
+  local lost = "MISSING " .. cfg.controllers.lift.label
+  check(wait_for(function() return term_shows(lost) end, 5) ~= nil,
+    "with the modem attached the flight loop starts and reports " .. lost, term_text())
   check(shows("monitor_4", "PFD") and not shows("monitor_4", "START-UP FAILED"),
-    "after attaching it the flight computer starts")
+    "the monitors show the PFD")
+  dump("modem attached")
+  held_back = {}
+  os.queueEvent("peripheral", cfg.controllers.lift.name)
+  check(wait_for(function() return not term_shows(lost) end, 5) ~= nil,
+    "after attaching the controller " .. lost .. " is gone", term_text())
   dump("attached")
 end
 
@@ -369,8 +407,194 @@ local function flight_script()
   check(t ~= nil, "takes over again once it goes quiet", string.format("y %.2f", w.y))
 end
 
+-- NAV from a saved calibration: goto, the NAV and DOCK pages, the flight
+-- recorder and the host inbox.
+local function nav_script()
+  sleep(2)
+  type_line("alt 200")
+  type_line("hover")
+  local reached = wait_y(200, 90)
+  check(reached ~= nil, "lifts off and holds Y 200", string.format("y %.2f", w.y))
+  type_line("wp save home")
+  check(fs.exists("/ap2_nav.dat"), "wp save writes /ap2_nav.dat")
+  local tx, tz = math.floor(w.x + 40 + 0.5), math.floor(w.z + 0.5)
+  type_line(string.format("goto %d %d 200 90", tx, tz))
+  press("monitor_7", "B1") -- MENU
+  press("monitor_7", "T4") -- the fourth page: NAV
+  check(shows("monitor_7", "LEG 1/1"), "MENU -> NAV shows the active leg")
+  -- Up to the transit floor (min_transit_alt), 40 blocks east, back down to 200.
+  local t0, arrived, top = os.clock(), nil, 0
+  while os.clock() - t0 < 300 do
+    top = math.max(top, w.y)
+    if shows("monitor_7", "ARRIVED") then arrived = os.clock() - t0; break end
+    sleep(0.5)
+  end
+  check(arrived ~= nil, "NAV page shows ARRIVED within 300 s", tostring(arrived))
+  check(top >= cfg.nav.min_transit_alt - 2, "climbed to the transit floor on the way", string.format("top %.1f", top))
+  local d = math.sqrt((w.x - tx) ^ 2 + (w.z - tz) ^ 2)
+  local herr = math.abs(((w.psi - 90 + 180) % 360) - 180)
+  check(d <= 2, "holds within 2 blocks of the point", string.format("%.2f blocks", d))
+  check(herr <= cfg.heading.hover_deadzone + 0.5, "points at bearing 90", string.format("hdg %.2f", w.psi))
+  check(math.abs(w.y - 200) < 1.5, "at Y 200", string.format("y %.2f", w.y))
+  dump("nav arrived")
+
+  type_line("rec on")
+  sleep(3)
+  type_line("rec off")
+  local rows, header = 0, nil
+  if fs.exists("/ap2_rec.csv") then
+    local h = fs.open("/ap2_rec.csv", "r")
+    header = h.readLine()
+    while h.readLine() do rows = rows + 1 end
+    h.close()
+  end
+  check(header == require("ap2.recorder").HEADER, "recording has the CSV header", tostring(header))
+  check(rows >= 10, "3 s of recording holds at least 10 rows", rows .. " rows")
+
+  -- DOCK page: STEP 5, then STBD 5. Facing east, starboard is +Z.
+  press("monitor_7", "B1") -- MENU
+  press("monitor_7", "T5") -- the fifth page: DOCK
+  sleep(0.5)
+  check(shows("monitor_7", "NAV HOLD ARRIVED"), "MENU -> DOCK shows the NAV hold it moves from")
+  press("monitor_7", "T3") -- STEP 5
+  check(shows("monitor_7", "STEP 5 blocks"), "STEP 5 is selected")
+  press("monitor_7", "L4") -- STBD 5
+  sleep(1)
+  check(shows("monitor_7", "dock stbd 5") and shows("monitor_7", "DOCK HOLD"), "STBD 5 is accepted and becomes a dock hold",
+    screen("monitor_7"):match("dock[^\n]*"))
+  sleep(40)
+  local dd = math.sqrt((w.x - tx) ^ 2 + (w.z - (tz + 5)) ^ 2)
+  check(dd <= 2, "the ship holds 5 blocks to starboard", string.format("%.2f blocks off", dd))
+  dump("dock stbd 5")
+
+  -- Host inbox: a command file written from outside is run and answered.
+  local h = fs.open("/ap2_host.in", "w")
+  h.write("wp list\ngoto 10\n")
+  h.close()
+  sleep(2.5)
+  local log = ""
+  if fs.exists("/ap2_host.log") then
+    local lh = fs.open("/ap2_host.log", "r")
+    log = lh.readAll()
+    lh.close()
+  end
+  check(not fs.exists("/ap2_host.in") and log:find("wp list -> OK waypoints: home", 1, true) ~= nil
+    and log:find("goto 10 -> REJECTED goto X Z", 1, true) ~= nil, "host inbox commands are run and answered", log)
+  check(fs.exists("/ap2_host.status"), "host inbox keeps a status snapshot")
+end
+
+-- Faults: a controller missing at boot, telemetry and monitor failures,
+-- monitors detached, and rednet commands without this ship's ID.
+local function fault_script()
+  local lift = cfg.controllers.lift.name
+  local function present_at(v)
+    for id, x in pairs(w.cmd) do
+      if id ~= "lift" and x ~= v then return false end
+    end
+    return true
+  end
+  sleep(3)
+  check(shows("monitor_4", "PFD"), "boots to the PFD with the elevation controller missing", screen("monitor_4"):match("[^\n]*"))
+
+  -- 1. DEBUG and KILL drive the controllers that are there.
+  type_line("debug")
+  check(wait_for(function() return present_at(15) end, 8) ~= nil,
+    "debug on the ground puts every present controller at 15", textutils.serialize(w.cmd))
+  check(w.cmd.lift == 0, "the missing elevation controller is not written", w.cmd.lift)
+  local t0 = os.clock()
+  for i = 1, #"kill" do os.queueEvent("char", ("kill"):sub(i, i)) end
+  os.queueEvent("key", keys.enter, false)
+  local killed
+  while os.clock() - t0 < 2 do
+    if present_at(0) then killed = os.clock() - t0; break end
+    sleep(0.05)
+  end
+  check(killed ~= nil and killed <= 1, "kill zeroes every present controller within 1 s", tostring(killed))
+  sleep(0.5)
+
+  -- 2. The elevation controller is attached and flown.
+  held_back = {}
+  os.queueEvent("peripheral", lift)
+  sleep(1)
+  type_line("alt 120")
+  type_line("hover")
+  check(wait_y(120, 70) ~= nil, "after attaching the elevation the ship climbs to Y 120", string.format("y %.2f", w.y))
+
+  -- 3. Ship telemetry fails for 2 s in cruise: safe hold, then back to 15 m/s.
+  type_line("spd 15")
+  type_line("cruise")
+  sleep(3)
+  local thrust0, lift0 = w.cmd.thrust, w.cmd.lift
+  local get_velocity = w.ship.getVelocity
+  w.ship.getVelocity = function() error("velocity unavailable", 0) end
+  local thrust_min, lift_dev, alerted = thrust0, 0, false
+  t0 = os.clock()
+  while os.clock() - t0 < 2 do
+    thrust_min = math.min(thrust_min, w.cmd.thrust)
+    lift_dev = math.max(lift_dev, math.abs(w.cmd.lift - lift0))
+    if term_shows("SHIP TELEMETRY") then alerted = true end
+    sleep(0.1)
+  end
+  w.ship.getVelocity = get_velocity
+  check(alerted, "the terminal shows SHIP TELEMETRY", term_text())
+  check(thrust_min < thrust0, "rear thrust drops during the fault", thrust0 .. " -> " .. thrust_min)
+  check(lift_dev <= 0.1 * math.max(lift0, 1), "the elevation stays within 10 %", lift0 .. " +- " .. lift_dev)
+  sleep(20)
+  local speed = math.sqrt(w.vx * w.vx + w.vz * w.vz)
+  check(math.abs(speed - 15) < 1.5, "20 s after the fault the ship cruises at 15 m/s", string.format("%.2f", speed))
+  dump("after telemetry fault")
+
+  -- 4. monitor_5 fails to draw for 1 s: flight goes on, the MFD comes back.
+  local m5 = monitors.monitor_5
+  local page5 = shows("monitor_5", "HSI") and "HSI" or screen("monitor_5"):match("%u%u%u+")
+  local mw, mb = m5.obj.write, m5.obj.blit
+  m5.obj.write = function() error("monitor_5 failed", 0) end
+  m5.obj.blit = m5.obj.write
+  local y_dev = 0
+  t0 = os.clock()
+  local reported = false
+  while os.clock() - t0 < 1 do
+    y_dev = math.max(y_dev, math.abs(w.y - 120))
+    if term_shows("DISPLAY ERROR") then reported = true end
+    sleep(0.1)
+  end
+  m5.obj.write, m5.obj.blit = mw, mb
+  m5.obj.clear()
+  local back = wait_for(function()
+    y_dev = math.max(y_dev, math.abs(w.y - 120))
+    return shows("monitor_5", page5)
+  end, 3)
+  check(back ~= nil, "monitor_5 shows " .. tostring(page5) .. " again within 3 s", screen("monitor_5"):match("[^\n]*"))
+  check(y_dev <= 1, "altitude stays within 1 block while a monitor fails", string.format("%.2f", y_dev))
+  check(reported, "the terminal reports DISPLAY ERROR", term_text():match("[^\n]*ERROR[^\n]*"))
+
+  -- 5. Every monitor detached: the terminal still flies the ship.
+  local names = { "monitor_4", "monitor_5", "monitor_6", "monitor_7", "monitor_9" }
+  for _, name in ipairs(names) do held_back[name] = true end
+  for _, name in ipairs(names) do os.queueEvent("peripheral_detach", name) end
+  sleep(1)
+  type_line("alt 125")
+  check(wait_y(125, 40) ~= nil, "with every monitor gone 'alt 125' still climbs to 125", string.format("y %.2f", w.y))
+  for _, m in pairs(monitors) do m.obj.clear() end
+  held_back = {}
+  for _, name in ipairs(names) do os.queueEvent("peripheral", name) end
+  check(wait_for(function() return shows("monitor_4", "PFD") end, 3) ~= nil,
+    "after reattaching, monitor_4 shows the PFD", screen("monitor_4"):match("[^\n]*"))
+  dump("monitors back")
+
+  -- 6. Rednet commands must carry this ship's ID.
+  type_line("hover")
+  sleep(2)
+  os.queueEvent("rednet_message", 99, { ap2 = "cmd", c = "mode", v = "KILL" }, cfg.protocol)
+  sleep(1)
+  check(term_shows("mode HOVER"), "a rednet command without a ship ID is ignored", term_text():match("mode %u+"))
+  os.queueEvent("rednet_message", 99, { ap2 = "cmd", c = "mode", v = "KILL", ship = 7 }, cfg.protocol)
+  sleep(1)
+  check(term_shows("mode KILL"), "the same command with this ship's ID is taken", term_text():match("mode %u+"))
+end
+
 local role = scenario == "flight" and "flight" or "both"
-local scripts = { both = both_script, missing = missing_script, flight = flight_script }
+local scripts = { both = both_script, missing = missing_script, flight = flight_script, nav = nav_script, fault = fault_script }
 local ok, err = pcall(parallel.waitForAny,
   physics,
   function() shell.run("/ap2_start.lua", role) end,
