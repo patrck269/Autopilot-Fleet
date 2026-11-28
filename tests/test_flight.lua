@@ -3,6 +3,7 @@
 package.path = "./?.lua;" .. package.path
 local plant = require("tests.plant")
 local util = require("ap3.util")
+local actuators = require("ap3.actuators")
 
 -- Station keeping holds inside deliberate bands (fewer controller writes):
 -- altitude is held closed-loop within 1 block, heading within the mode's
@@ -340,12 +341,16 @@ for _, case in ipairs({ { "90 deg off", { x = 0, y = 0, z = -1 } }, { "180 deg o
     return sim.w.vx * math.cos(a) + sim.w.vz * math.sin(a)
   end
   local worst = 0
+  local growing = false
   sim.run(90, function(s2)
     local stb = s2.w.cmd.bow_stbd > 0 and s2.w.cmd.stern_stbd > 0
     local prt = s2.w.cmd.bow_port > 0 and s2.w.cmd.stern_port > 0
     local side = stb and 1 or (prt and -1 or 0)
     if side ~= 0 and side ~= last then switches = switches + 1; last = side end
     worst = math.max(worst, math.abs(true_side()))
+    for _, a in ipairs(s2.ap:alerts(s2.s, s2.w.t)) do
+      if a:find("SIDEWAYS DRIFT GROWING", 1, true) then growing = true end
+    end
   end)
   -- 90 deg off: the drift shows up as fore/aft, the pushers brake it
   -- and reveal the bow. 180 deg off: a sideways drift can't reveal it and
@@ -355,6 +360,13 @@ for _, case in ipairs({ { "90 deg off", { x = 0, y = 0, z = -1 } }, { "180 deg o
     check(worst < 4, case[1] .. ": the drift is never made much worse", string.format("worst %.2f m/s (started 3)", worst))
   end
   check(switches <= 4, case[1] .. ": brake does not flap port/starboard", switches .. " side changes")
+  -- 53. Braking the wrong way (180 deg off) is reported; a brake that
+  -- works (90 deg off) is not.
+  if case[1] == "180 deg off" then
+    check(growing, case[1] .. ": 'SIDEWAYS DRIFT GROWING' shown while the brake pushes the wrong way")
+  else
+    check(not growing, case[1] .. ": no 'SIDEWAYS DRIFT GROWING' alert")
+  end
   -- The bow is learned from the pushers' push, so it may need a cruise.
   local brg = util.round(sim.s.hdg) % 360
   sim.cmd("brg", brg)
@@ -1068,6 +1080,143 @@ do
   sim.run(30, function(_, s) lo, hi = math.min(lo, s.y), math.max(hi, s.y) end)
   check(hi - 200 < 2 and 200 - lo < 2, "ticking again, altitude stays within 2 blocks",
     string.format("%.2f..%.2f", lo, hi))
+end
+
+local K900 = 10 / (plant.rho(62) * 900 * 900)
+local BOW_X = { x = 1, y = 0, z = 0 }
+
+print("48. Safe hold: what the motors get while no control step can run")
+do
+  local sim = plant.new({ y = 200, lift = 900, saved = { k = K900, bow = BOW_X } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(2)
+  local out = sim.ap:safe_out(sim.s)
+  local hover = util.round(sim.ap.alt:hover_rpm(sim.s.rho))
+  local lift_ok, rest = true, out.thrust_port == 0 and out.thrust_stbd == 0
+  for _, id in ipairs(actuators.GROUPS.lift) do lift_ok = lift_ok and out[id] == hover end
+  for _, id in ipairs(actuators.GROUPS.rcs) do rest = rest and out[id] == 0 end
+  check(lift_ok, "HOVER: the four lift corners at the hover RPM", hover .. " RPM, bow port " .. tostring(out.lift_bow_port))
+  check(rest, "HOVER: pushers and RCS at 0")
+  sim.cmd("mode", "STBY")
+  out = sim.ap:safe_out(sim.s)
+  local untouched = true
+  for _, id in ipairs(actuators.GROUPS.lift) do untouched = untouched and out[id] == nil end
+  check(untouched and out.thrust_port == 0 and out.bow_port == 0, "STBY: lift left alone, pushers and RCS at 0")
+  sim.cmd("mode", "KILL")
+  out = sim.ap:safe_out(sim.s)
+  local zero = 0
+  for _, id in ipairs(actuators.ORDER) do if out[id] == 0 then zero = zero + 1 end end
+  check(zero == 10, "KILL: all ten at 0", zero .. " at 0")
+end
+
+print("49. A motor lost in flight: the loops fly on, learning stays put")
+do
+  local sim = plant.new({ y = 200, lift = 900, psi = 90, saved = { k = K900, bow = BOW_X } })
+  sim.cmd("alt", 200)
+  sim.cmd("brg", 90)
+  sim.cmd("spd", 20)
+  sim.cmd("mode", "CRUISE")
+  sim.run(40)
+  local A0 = sim.ap.spd.A
+  -- Its control line cut: the motor keeps spinning at its last RPM.
+  sim.bank:set_device("thrust_port", nil)
+  local worst = 0
+  sim.run(60, function(_, s) worst = math.max(worst, math.abs(util.wrap180(s.hdg - 90))) end)
+  check(sim.ap.lost.thrust, "the pusher group shows a motor lost")
+  check(math.abs(sim.ap.spd.A / A0 - 1) < 0.05, "lost pusher: pusher strength changed under 5%",
+    string.format("%.2f -> %.2f", A0, sim.ap.spd.A))
+  check(worst < HDG_CRUISE, "lost pusher: heading within " .. HDG_CRUISE .. " deg", string.format("%.2f", worst))
+  print(string.format("     speed %.1f m/s on the remaining pusher", sim.s.v_fwd))
+
+  local hov = plant.new({ y = 200, lift = 900, psi = 0, saved = { k = K900, bow = BOW_X } })
+  hov.cmd("alt", 200)
+  hov.cmd("mode", "HOVER")
+  hov.run(40)
+  local k0 = hov.ap.alt.k
+  hov.bank:set_device("lift_bow_port", nil)
+  local m = watch()
+  hov.run(60, m.hook)
+  check(m.max_y - 200 < ALT_TOL and 200 - m.min_y < ALT_TOL, "lost lift corner: holds 200 within " .. ALT_TOL .. " for 60 s",
+    string.format("min %.2f max %.2f", m.min_y, m.max_y))
+  check(math.abs(hov.ap.alt.k / k0 - 1) < 0.02, "lost lift corner: hover calibration changed under 2%",
+    string.format("k x%.3f", hov.ap.alt.k / k0))
+end
+
+print("50. Station strengths follow the caps; rcs reset forgets the sideways one")
+do
+  -- Saved at half the pusher and RCS caps of today's config: force goes with RPM^2.
+  local sim = plant.new({ y = 200, lift = 900, psi = 0,
+    saved = { k = K900, bow = BOW_X, station = { f = 40, s = 20 },
+      thrust_cap = CFG.motors.thrust_port.cap / 2, rcs_cap = CFG.motors.bow_port.cap / 2 } })
+  sim.cmd("alt", 200)
+  sim.cmd("mode", "HOVER")
+  sim.run(0.1)
+  local abs = sim.ap.station.abs or {}
+  check(abs.f and math.abs(abs.f - 160) <= 1 and math.abs(abs.s - 80) <= 1, "strengths scaled x4 to the caps",
+    string.format("f %s s %s", tostring(abs.f), tostring(abs.s)))
+  local ok = sim.ap:command({ c = "rcs_reset" }, sim.s)
+  check(ok and sim.ap.station.gain.s == 1, "rcs reset: the sideways station gain is back to 1",
+    tostring(sim.ap.station.gain.s))
+end
+
+print("51. A damaged saved bow is ignored")
+for _, case in ipairs({ { "bow without y and z", { x = 1 } }, { "zero bow", { x = 0, y = 0, z = 0 } } }) do
+  local ok, sim = pcall(plant.new, { saved = { bow = case[2] } })
+  if ok then ok = pcall(sim.run, 1) end
+  check(ok and sim.ap.bow_learned == false, case[1] .. ": starts, bow not learned",
+    ok and tostring(sim.ap.bow_learned) or tostring(sim))
+end
+
+print("52. NAV bounds: Y clamped, far legs refused")
+do
+  local sim = nav_hull()
+  local ok, text = sim.ap:command({ c = "goto", v = { x = 100, z = 0, y = 1e6 } }, sim.s)
+  check(ok and sim.ap.nav.active[1].y == 2000, "goto Y 1e6 flies to Y 2000",
+    tostring(text) .. ", y " .. tostring(ok and sim.ap.nav.active[1].y))
+  sim.cmd("mode", "HOVER")
+  ok, text = sim.ap:command({ c = "goto", v = { x = sim.s.x + 30000, z = sim.s.z } }, sim.s)
+  check(not ok and text:find("limit 20000", 1, true) ~= nil and sim.ap.mode == "HOVER",
+    "a point 30000 blocks away is refused", tostring(text))
+  assert(sim.ap:command({ c = "route_add", v = { x = 100, z = 0 } }, sim.s))
+  assert(sim.ap:command({ c = "route_add", v = { x = 100, z = 25000 } }, sim.s))
+  ok, text = sim.ap:command({ c = "route_go" }, sim.s)
+  check(not ok and text:find("leg 2", 1, true) ~= nil, "a route hop past the limit is refused", tostring(text))
+end
+
+print("54. 'debug' in the air needs 'debug confirm'")
+do
+  local sim = nav_hull()
+  local ok, text = sim.ap:command({ c = "debug" }, sim.s)
+  check(not ok and text:find("debug confirm", 1, true) ~= nil and sim.ap.mode == "HOVER",
+    "in HOVER at Y 200: refused", tostring(text))
+  local ground = plant.new({})
+  ground.run(1)
+  ok, text = ground.ap:command({ c = "debug" }, ground.s)
+  check(ok and ground.ap.mode == "DEBUG", "on the ground, lift at 0: mode DEBUG", tostring(text))
+end
+
+print("55. A saved bow axis stays put through gusty turns")
+-- Gusts and a turn pair that slides the hull put force along other axes
+-- than the pushers': the bow learner must not vote the saved axis away.
+do
+  math.randomseed(13)
+  local X = { x = 1, y = 0, z = 0 }
+  local sim = plant.new({ y = 200, lift = 900, psi = 0, gust = 0.3, turn_slide = 8,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = X } })
+  sim.cmd("alt", 200)
+  sim.cmd("brg", 0)
+  sim.cmd("spd", 20)
+  sim.cmd("mode", "CRUISE")
+  local worst = 1
+  local function hook(s2) worst = math.min(worst, util.dot(s2.tel.forward, X)) end
+  sim.run(20, hook)
+  for i = 1, 4 do
+    sim.cmd("brg", (i * 90) % 360)
+    sim.run(40, hook)
+  end
+  check(worst > 0.99, "the bow stays +X for 180 s of turns", string.format("worst dot %.3f, now %s", worst,
+    util.axis_name(sim.tel.forward)))
 end
 
 print(failures == 0 and "ALL FLIGHT CHECKS PASSED" or (failures .. " FLIGHT CHECK(S) FAILED"))

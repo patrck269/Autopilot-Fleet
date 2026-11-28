@@ -10,6 +10,7 @@ local bombbay = require("ap3.bombbay")
 local store = require("ap3.store")
 local recorder = require("ap3.recorder")
 local cmdline = require("ap3.cmdline")
+local guard = require("ap3.guard")
 
 local M = {}
 
@@ -31,7 +32,8 @@ function M.run(cfg, opts)
   local saved = store.load(cfg.cal_file)
   if saved then actuators.apply_layout(cfg, saved.rcs_map) end
 
-  -- 1. Required modems and peripherals. Nothing is driven until all are present.
+  -- 1. Required modems and the ship API. Motors are not required: the
+  -- program flies with the ones present.
   while true do
     local errors
     errors, warnings = checks.flight(cfg, env)
@@ -46,7 +48,7 @@ function M.run(cfg, opts)
   end
 
   local devices = {}
-  for id, c in pairs(cfg.motors) do devices[id] = P.wrap(c.name) end
+  for id, c in pairs(cfg.motors) do devices[id] = checks.motor_ok(cfg, P, id) and P.wrap(c.name) or nil end
   local bank = actuators.new(cfg, devices)
   bank:seed()
   local bay = bombbay.new(cfg, P, store)
@@ -65,7 +67,10 @@ function M.run(cfg, opts)
   if lift > 0 then
     -- Seed the hover from the lift only without a saved calibration: a ship
     -- that was not ticking leaves the lift wherever a wound-up loop put it.
-    if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) then ap.alt:seed_from_hover(lift, last_s.rho) end
+    -- A missing lift motor makes the collective say nothing about the hover.
+    if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) and not bank:group_lost("lift") then
+      ap.alt:seed_from_hover(lift, last_s.rho)
+    end
     ap.tgt.alt = util.round(last_s.y)
     ap:engage("HOVER", last_s)
   end
@@ -195,6 +200,7 @@ function M.run(cfg, opts)
       if h then h.close() end
       fs.delete(hc.inbox)
       host_seen = now
+      if fs.exists(hc.log) and fs.getSize(hc.log) > hc.log_max then fs.delete(hc.log) end
       local log = fs.open(hc.log, "a")
       for line in text:gmatch("[^\r\n]+") do
         local cmd, err = cmdline.parse(line)
@@ -211,12 +217,38 @@ function M.run(cfg, opts)
     if now - host_seen < hc.active then store.save(hc.status, host_snapshot(now)) end
   end
 
+  -- Periodic calibration save: returns nil when nothing moved enough to
+  -- save, else whether the save worked (last_saved only moves on success,
+  -- so a failed save is tried again next time).
+  local function save_calibration()
+    local cur = ap:saved()
+    local function moved(a, b, tol)
+      if a == nil or b == nil then return a ~= b end
+      return math.abs(a - b) > tol * math.max(math.abs(b), 1e-9)
+    end
+    local st, st0 = cur.station or {}, last_saved.station or {}
+    if moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
+      or moved(cur.yaw_b, last_saved.yaw_b, 0.05) or cur.rcs_cap ~= last_saved.rcs_cap
+      or cur.thrust_cap ~= last_saved.thrust_cap
+      or moved(st.f, st0.f, 0.05) or moved(st.s, st0.s, 0.05)
+      or (cur.bow ~= nil) ~= (last_saved.bow ~= nil)
+      or (cur.bow and last_saved.bow and util.dot(cur.bow, last_saved.bow) < 0.9) then
+      if not store.save(cfg.cal_file, cur) then return false end
+      last_saved = cur
+      return true
+    end
+    return nil
+  end
+
   local function control()
     local period = cfg.loop_period
     local timer = os.startTimer(period)
     local last = os.clock()
     local save_at = os.clock() + 30
     local host_at = os.clock()
+    -- Continuous control failure (no telemetry, or the autopilot raising):
+    -- hold safely and, after fault_reboot s, reboot.
+    local watch = guard.watch(cfg.fault_reboot)
     while true do
       local ev, id = os.pullEvent("timer")
       if id == timer then
@@ -224,43 +256,54 @@ function M.run(cfg, opts)
         local now = os.clock()
         local dt = util.clamp(now - last, 0.05, 0.5)
         last = now
+        local out
         local ok, s = pcall(tel.read)
         if ok then
           faults.telemetry = nil
           last_s = s
-          local out = ap:step(s, now, dt, bank)
-          for _, ch in ipairs(actuators.ORDER) do bank:set(ch, out[ch]) end
-          rec:sample(now, s, ap, bank)
+          local good, res = pcall(ap.step, ap, s, now, dt, bank)
+          if good then
+            faults.control = nil
+            out = res
+          else
+            if res == "Terminated" then error(res, 0) end
+            faults.control = "CONTROL ERROR: " .. tostring(res)
+            -- A route cannot be trusted to a failing step: stop where we are.
+            if ap.mode == "NAV" then pcall(ap.engage, ap, "HOVER", s) end
+          end
         else
+          if s == "Terminated" then error(s, 0) end
           faults.telemetry = "SHIP TELEMETRY: " .. tostring(s)
         end
-        bay:update(now)
+        if out then
+          watch:good()
+        else
+          local safe_ok, safe = pcall(ap.safe_out, ap, last_s)
+          out = safe_ok and safe or {}
+          if watch:bad(now) then
+            guard.log(cfg.crash_file, "flight", string.format("control failed for %g s: %s", cfg.fault_reboot,
+              tostring(faults.control or faults.telemetry)))
+            os.reboot()
+          end
+        end
+        for _, ch in ipairs(actuators.ORDER) do bank:set(ch, out[ch]) end
+        if ok and rec.h and not guard.call(faults, "rec", "RECORDER", rec.sample, rec, now, s, ap, bank) then
+          pcall(rec.stop, rec)
+        end
+        guard.call(faults, "bay", "BOMB BAY", bay.update, bay, now)
         if now - sent_at >= cfg.status_period then
-          link:send_status(status(now))
+          guard.call(faults, "status", "STATUS", function() link:send_status(status(now)) end)
           sent_at = now
         end
         if now >= host_at then
           host_at = now + cfg.host.poll
-          host_poll(now)
+          guard.call(faults, "host", "HOST INBOX", host_poll, now)
         end
         if reboot_at and now >= reboot_at then os.reboot() end
         if now >= save_at then
           save_at = now + 30
-          local cur = ap:saved()
-          local function moved(a, b, tol)
-            if a == nil or b == nil then return a ~= b end
-            return math.abs(a - b) > tol * math.max(math.abs(b), 1e-9)
-          end
-          local st, st0 = cur.station or {}, last_saved.station or {}
-          if moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
-            or moved(cur.yaw_b, last_saved.yaw_b, 0.05) or cur.rcs_cap ~= last_saved.rcs_cap
-            or cur.thrust_cap ~= last_saved.thrust_cap
-            or moved(st.f, st0.f, 0.05) or moved(st.s, st0.s, 0.05)
-            or (cur.bow ~= nil) ~= (last_saved.bow ~= nil)
-            or (cur.bow and last_saved.bow and util.dot(cur.bow, last_saved.bow) < 0.9) then
-            store.save(cfg.cal_file, cur)
-            last_saved = cur
-          end
+          local done, saved_ok = guard.call(faults, "save", "SAVE", save_calibration)
+          if done and saved_ok == false then faults.save = "CALIBRATION SAVE FAILED" end
         end
       end
     end
@@ -268,8 +311,31 @@ function M.run(cfg, opts)
 
   local function writer()
     while true do
-      if bank:service(os.clock()) == nil then sleep(0.05) end
+      local ok, id = pcall(bank.service, bank, os.clock())
+      if not ok then
+        if id == "Terminated" then error(id, 0) end
+        faults.writer = "WRITER ERROR: " .. tostring(id)
+        sleep(0.05)
+      else
+        faults.writer = nil
+        if id == nil or bank.ch[id].fault then sleep(0.05) end
+      end
     end
+  end
+
+  -- A motor that comes back is wrapped and read again; one that goes is
+  -- modelled at its last RPM (see actuators.set_device).
+  local function rescan()
+    for id, c in pairs(cfg.motors) do
+      local present = checks.motor_ok(cfg, P, id)
+      if present and bank.ch[id].dev == nil then
+        bank:set_device(id, P.wrap(c.name))
+        bank:seed(id)
+      elseif not present and bank.ch[id].dev ~= nil then
+        bank:set_device(id, nil)
+      end
+    end
+    bay:scan()
   end
 
   local function receiver()
@@ -277,18 +343,9 @@ function M.run(cfg, opts)
       local ev = { os.pullEvent() }
       local kind, msg = link:parse(ev)
       if kind == "cmd" then
-        handle(msg)
+        guard.call(faults, "cmd", "COMMAND", handle, msg)
       elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then
-        for id, c in pairs(cfg.motors) do
-          local present = P.isPresent(c.name)
-          if present and bank.ch[id].dev == nil then
-            bank:set_device(id, P.wrap(c.name))
-            bank:seed()
-          elseif not present and bank.ch[id].dev ~= nil then
-            bank:set_device(id, nil)
-          end
-        end
-        bay:scan()
+        guard.call(faults, "periph", "PERIPHERALS", rescan)
       end
     end
   end

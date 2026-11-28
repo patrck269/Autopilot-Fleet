@@ -98,4 +98,99 @@ do
   for _, c in pairs(bank.ch) do assert(c.applied == 0, c.id .. " not killed") end
   for i = 3, #calls do assert(calls[i].rpm == 0, "stale batch survived kill") end
 end
+
+-- KILL with one motor whose write keeps failing: the others still reach 0
+-- at once, and the failing one is retried every 0.5 s, not every tick.
+do
+  local bank, _, calls, time = fixture()
+  local attempts = 0
+  bank.ch.bow_port.dev = {
+    setSpeed = function() attempts = attempts + 1; error("motor gone", 0) end,
+  }
+  for _, c in pairs(bank.ch) do c.applied = 500 end
+  bank:kill()
+  local tick = 0
+  for t = 0, 2 - 1e-9, 0.05 do
+    tick = tick + 1
+    time(t)
+    local before = attempts
+    local id = bank:service(t)
+    if tick == 10 then
+      for _, c in pairs(bank.ch) do
+        assert(c.id == "bow_port" or c.applied == 0, c.id .. " not zero within 10 service calls")
+      end
+    end
+    if tick > 10 then
+      if attempts > before then
+        assert(id == "bow_port", "attempt not reported as bow_port")
+      else
+        assert(id == nil, "service wrote " .. tostring(id) .. " between attempts")
+      end
+    end
+  end
+  assert(attempts >= 2 and attempts <= 6, "failing motor attempted " .. attempts .. " times in 2 s")
+  assert(bank.ch.bow_port.fault, "failing motor shows its fault")
+  for _, call in ipairs(calls) do assert(call.rpm == 0, "kill wrote a nonzero RPM") end
+end
+
+-- A failed write leaves applied where it was, so the retry still slews.
+do
+  local bank, _, calls, time = fixture()
+  local fail_next = true
+  local inner = bank.ch.thrust_port.dev.setSpeed
+  bank.ch.thrust_port.dev.setSpeed = function(v)
+    if fail_next then fail_next = false; error("busy", 0) end
+    inner(v)
+  end
+  bank.ch.thrust_port.applied, bank.ch.thrust_stbd.applied = 0, 0
+  bank:set("thrust_port", 10000)
+  time(1)
+  assert(bank:service(1) == "thrust_port", "first write attempted")
+  assert(bank:applied("thrust_port") == 0, "failed write changed applied")
+  assert(#calls == 0, "failed write recorded as made")
+  time(2.1)
+  assert(bank:service(2.1) == "thrust_port", "write retried after the interval")
+  assert(calls[1].rpm == 900, "retry jumped to " .. tostring(calls[1].rpm) .. " instead of slewing to 900")
+end
+
+-- A motor that goes away is modelled at its last RPM; one that comes back
+-- is read again without disturbing the others.
+do
+  local bank, w = fixture()
+  local dev = bank.ch.thrust_port.dev
+  bank.ch.thrust_port.applied = 1773
+  bank.ch.thrust_port.fault = "old"
+  assert(not bank:group_lost("thrust"), "thrust lost with both pushers present")
+  bank:set_device("thrust_port", nil)
+  assert(bank:applied("thrust_port") == 1773, "lost motor forgot its RPM")
+  assert(bank.ch.thrust_port.fault == nil, "lost motor keeps a write fault")
+  assert(bank:group_lost("thrust"), "group_lost misses the lost pusher")
+  assert(not bank:group_lost("lift"), "lift reported lost")
+  local found = false
+  for _, a in ipairs(bank:alerts(0)) do
+    if a == "LOST L8 PUSH PORT AT 1773 RPM" then found = true end
+    assert(a ~= "MISSING L8 PUSH PORT", "lost motor reported as missing")
+  end
+  assert(found, "no LOST alert for the pusher")
+  bank.ch.lift_bow_port.prop = 1234
+  w.cmd.thrust_port = 600
+  bank:set_device("thrust_port", dev)
+  bank:seed("thrust_port")
+  assert(bank:applied("thrust_port") == 600, "reattached motor not read again")
+  assert(bank.ch.lift_bow_port.prop == 1234, "seeding one motor changed another's prop")
+  assert(not bank:group_lost("thrust"), "thrust still lost after reattach")
+  for _, a in ipairs(bank:alerts(0)) do assert(not a:find("PUSH PORT", 1, true), "alert left: " .. a) end
+end
+
+-- A motor absent from the start is reported missing.
+do
+  local bank = fixture()
+  bank:set_device("lift_bow_port", nil)
+  bank.ch.lift_bow_port.applied = nil
+  local found = false
+  for _, a in ipairs(bank:alerts(0)) do
+    if a == "MISSING E7 LIFT BOW PORT" then found = true end
+  end
+  assert(found, "no MISSING alert for a motor never seen")
+end
 print("ALL ACTUATOR CHECKS PASSED")

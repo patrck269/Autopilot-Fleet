@@ -16,6 +16,7 @@ local FILES = {
   "ap3/command.lua",
   "ap3/config.lua",
   "ap3/flight.lua",
+  "ap3/guard.lua",
   "ap3/heading.lua",
   "ap3/level.lua",
   "ap3/link.lua",

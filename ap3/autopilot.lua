@@ -12,7 +12,8 @@
 --   KILL    every motor to 0 at once; stays until another mode is chosen
 --   DEBUG   every motor at +debug_rpm as written to the block (the
 --           config sign is not applied), to see which way each prop pushes.
---           The lift drops to that RPM too. Learning is paused.
+--           The lift drops to that RPM too. Learning is paused. With the
+--           lift turning in the air, 'debug' is refused: 'debug confirm'.
 local util = require("ap3.util")
 local altitude = require("ap3.altitude")
 local speed = require("ap3.speed")
@@ -39,9 +40,16 @@ local RCS = actuators.GROUPS.rcs
 -- opts: { rcs_off = true while the helm steers (survives a reboot),
 --         nav = saved waypoints and route } or nil.
 function M.new(cfg, saved, sea_rho, tel, opts)
-  if saved and type(saved.bow) == "table" and util.finite(saved.bow.x) then
-    tel.set_forward(saved.bow)
+  -- A saved bow counts only as a finite, roughly unit vector: anything else
+  -- (a damaged save) would aim the pushers and the levelling along nothing.
+  local bow = saved and saved.bow
+  if type(bow) ~= "table" or not (util.finite(bow.x) and util.finite(bow.y) and util.finite(bow.z)) then
+    bow = nil
+  else
+    local len = math.sqrt(bow.x * bow.x + bow.y * bow.y + bow.z * bow.z)
+    if len < 0.5 or len > 1.5 then bow = nil end
   end
+  if bow then tel.set_forward(bow) end
   local self = setmetatable({
     cfg = cfg,
     tel = tel,
@@ -54,16 +62,18 @@ function M.new(cfg, saved, sea_rho, tel, opts)
     sea_rho = sea_rho or 1,
     level = level.new(cfg),
     nav = nav.new(cfg, opts and opts.nav),
-    station = station.new(cfg, saved),
+    station = station.new(cfg, saved, cfg.motors.thrust_port.cap, cfg.motors.bow_port.cap),
     station_pt = nil,  -- point station keeping holds this step ({ x, z }) or nil
     sway_target = nil, -- sideways velocity target (m/s to starboard) outside station keeping
     rcs_off = opts ~= nil and opts.rcs_off == true,
-    bow_learned = saved ~= nil and saved.bow ~= nil,
+    bow_learned = bow ~= nil,
     rcs_map = saved and saved.rcs_map or nil, -- RCS layout from an earlier check (applied at start-up)
     rcs_found = nil,                           -- a differing layout found by the last check
     caps = {},
     accel_limited_since = nil,
     events = {},
+    lost = { lift = false, thrust = false, rcs = false }, -- motor groups with a motor gone (set each step)
+    lift_now = 0,      -- collective lift RPM on the motors at the last step
   }, M)
   for id, c in pairs(cfg.motors) do self.caps[id] = c.cap end
   return self
@@ -149,6 +159,16 @@ function M:start_nav(list, s, dock)
     return false, "nav needs a confirmed bow axis: cruise forward until it is confirmed"
   end
   if s == nil then return false, "no telemetry" end
+  -- A hop longer than max_range is a typo in X or Z, not a trip.
+  local max_range = self.cfg.nav.max_range
+  local px, pz = s.x, s.z
+  for i, leg in ipairs(list) do
+    local d = math.sqrt((leg.x - px) ^ 2 + (leg.z - pz) ^ 2)
+    if d > max_range then
+      return false, string.format("leg %d is %d blocks away (limit %d): check X and Z", i, util.round(d), max_range)
+    end
+    px, pz = leg.x, leg.z
+  end
   if dock then
     self.nav:dock(list[1], s)
   else
@@ -199,7 +219,7 @@ function M:dock(v, s)
   elseif m == "down" then p.y = p.y - n
   elseif m == "turn" then p.brg = (p.brg + n) % 360
   end
-  p.y = util.clamp(p.y, -64, 2000)
+  p.y = util.clamp(p.y, nav.Y_MIN, nav.Y_MAX)
   p.name = "dock"
   local ok, text = self:start_nav({ p }, s, true)
   if not ok then return ok, text end
@@ -273,7 +293,7 @@ function M:command(msg, s)
     return true, "mode " .. v
   elseif c == "alt" then
     if not util.finite(v) then return false, "altitude must be a number" end
-    self.tgt.alt = util.clamp(v, -64, 2000)
+    self.tgt.alt = util.clamp(v, nav.Y_MIN, nav.Y_MAX)
     self:log("ALT " .. util.fmt(self.tgt.alt))
     return true, "altitude " .. util.fmt(self.tgt.alt)
   elseif c == "alt_step" then
@@ -310,8 +330,16 @@ function M:command(msg, s)
     self.tgt.brg = util.round(s.hdg) % 360
     self:log("SYNC")
     return true, "targets set to current altitude and heading"
+  elseif c == "debug" then
+    -- DEBUG drops the lift to debug_rpm: in the air that needs 'debug confirm'
+    -- (which sends mode DEBUG, as the MFD's two presses do).
+    if self.lift_now > self.cfg.debug_rpm and not (M.FLYING[self.mode] and self.alt.grounded) then
+      return false, "airborne: type 'debug confirm' to drop the lift to " .. self.cfg.debug_rpm .. " RPM"
+    end
+    return self:command({ c = "mode", v = "DEBUG" }, s)
   elseif c == "rcs_check" then
     if self.rcs_off then return false, "rcs is off: type 'rcs on' first" end
+    if self.lost.rcs then return false, "rcs check needs all four RCS motors" end
     if self.mode ~= "HOVER" or self.alt.grounded then
       return false, "rcs check runs in HOVER, in the air"
     end
@@ -347,6 +375,7 @@ function M:command(msg, s)
     local frame_ok = self.motion.frame_ok
     self.motion = motion.new(self.cfg, self.tel, self.sea_rho)
     self.motion.frame_ok = frame_ok
+    self.station:forget("s")
     self:log("RCS CAL RESET")
     return true, "rcs turning and sideways strength reset to the first guess"
   elseif c == "rcs_apply" then
@@ -375,6 +404,26 @@ function M:put_lift(out, L, s, dt)
   for id, rpm in pairs(self.level:mix(L, s, dt, active)) do out[id] = rpm end
 end
 
+-- RPM to hold while no control step can run (a Lua error in it, no ship
+-- telemetry) or the ship is not ticking: in KILL every motor 0; flying, the
+-- lift waits at the believed hover RPM and pushers and RCS rest; otherwise
+-- pushers and RCS rest and the lift is left alone. s: the last telemetry
+-- (its air density); without any the lift is left alone too.
+function M:safe_out(s)
+  local out = {}
+  if self.mode == "KILL" then
+    for _, id in ipairs(actuators.ORDER) do out[id] = 0 end
+    return out
+  end
+  if M.FLYING[self.mode] and s then
+    local hover = util.round(util.clamp(self.alt:hover_rpm(s.rho), 0, self.caps.lift_bow_port))
+    for _, id in ipairs(actuators.GROUPS.lift) do out[id] = hover end
+  end
+  out.thrust_port, out.thrust_stbd = 0, 0
+  for _, id in ipairs(RCS) do out[id] = 0 end
+  return out
+end
+
 -- One control step. Returns desired RPM per motor (nil = leave alone).
 function M:step(s, now, dt, bank)
   local out = {}
@@ -383,10 +432,16 @@ function M:step(s, now, dt, bank)
   bank.fine_lift = false
   local thr_applied = bank:effective("thrust")
   local thr_cap = self.caps.thrust_port
+  -- A motor gone from the network (ap3/actuators.lua) is modelled at its last
+  -- RPM. The closed loops keep flying with what is left; learning that
+  -- would credit the group's force wrongly pauses.
+  local lost = { lift = bank:group_lost("lift"), thrust = bank:group_lost("thrust"), rcs = bank:group_lost("rcs") }
+  self.lost = lost
+  self.station.paused = lost.thrust or lost.rcs
+  self.lift_now = bank:effective("lift")
 
   if self.mode == "KILL" then
-    for _, id in ipairs(actuators.ORDER) do out[id] = 0 end
-    return out
+    return self:safe_out(s)
   end
   if self.mode == "DEBUG" then
     -- The bank multiplies by sign on write; pre-multiply so the block gets +rpm.
@@ -411,11 +466,7 @@ function M:step(s, now, dt, bank)
   self.frozen = M.FLYING[self.mode] and self.frozen_for > cfg.freeze_time
   if self.frozen then
     self.alt.win, self.spd.win, self.hdg.win, self.motion.win, self.station.win = nil, nil, nil, nil, nil
-    local hover = util.round(util.clamp(self.alt:hover_rpm(s.rho), 0, self.caps.lift_bow_port))
-    for _, id in ipairs(actuators.GROUPS.lift) do out[id] = hover end
-    out.thrust_port, out.thrust_stbd = 0, 0
-    for _, id in ipairs(RCS) do out[id] = 0 end
-    return out
+    return self:safe_out(s)
   end
 
   local flying = M.FLYING[self.mode]
@@ -436,16 +487,22 @@ function M:step(s, now, dt, bank)
   if (self.frozen_for or 0) > 0 then
     self.alt.win, self.spd.win, self.hdg.win, self.motion.win, self.station.win = nil, nil, nil, nil, nil
   else
-    if flying then
+    if lost.lift then
+      self.alt.win = nil
+    elseif flying then
       self.alt:observe(s, lift_prop, now, want_up)
     end
-    self.spd:observe(s, thr_f, now)
+    if lost.thrust then
+      self.spd.win = nil
+    else
+      self.spd:observe(s, thr_f, now)
+    end
     if self.check then
       -- Single corners at full are not normal flight: learn nothing from them.
       self.hdg.win, self.motion.win = nil, nil
     else
-      self.hdg:observe(s, u_now, now)
-      self.motion:observe(s, thr_f, sw_now, now)
+      if lost.rcs then self.hdg.win = nil else self.hdg:observe(s, u_now, now) end
+      if lost.rcs or lost.thrust then self.motion.win = nil else self.motion:observe(s, thr_f, sw_now, now) end
     end
   end
 
@@ -460,6 +517,8 @@ function M:step(s, now, dt, bank)
     self:log("BOW AXIS CORRECTED " .. util.fmt(delta) .. " DEG")
     s = self.tel.read()
     self.spd:forget(s.v_fwd)
+    self.station:forget("f")
+    self.station:forget("s")
     self.hdg:reset()
   end
 
@@ -547,6 +606,7 @@ function M:step(s, now, dt, bank)
     drift = s.v_side, target = self.sway_target or 0, auth = auth, coming = auth * sw_now * cfg.heading.sway_lag,
     limit = (self.motion.frame_ok or self.bow_learned) and 1 or cfg.heading.probe_limit,
     force = sway_force,
+    pushing = not (self.motion.frame_ok or self.bow_learned) and math.abs(thr_f) >= cfg.frame.vote_force / 2,
   }
   if self.rcs_off then
     -- The Eureka helm steers: the RCS rests and the heading loop starts
@@ -600,6 +660,9 @@ function M:alerts(s, now)
   end
   if flying and self.hdg.sway_active and not (self.motion.frame_ok or self.bow_learned) then
     list[#list + 1] = "BOW AXIS NOT CONFIRMED YET: SIDEWAYS BRAKE GENTLE"
+  end
+  if flying and self.hdg.sway_growing then
+    list[#list + 1] = "SIDEWAYS DRIFT GROWING WHILE BRAKING: RUN 'rcs check'"
   end
   if s and math.abs(s.yaw_rate) > 3 * self.cfg.heading.max_rate then
     list[#list + 1] = "SPINNING " .. util.fmt(s.yaw_rate, 0) .. " DEG/S"

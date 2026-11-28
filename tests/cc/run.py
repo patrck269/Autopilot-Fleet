@@ -1,9 +1,10 @@
 """Run the CraftOS-PC smoke scenarios.
 
 Usage: python tests/cc/run.py <path to CraftOS-PC_console.exe> [scenario ...]
-Scenarios: both, missing, velocity, nav (default: all four). Each stages the repo into a throwaway
-CraftOS data directory with tests/cc/harness.lua as startup.lua, runs the
-emulator headless, and prints /report.txt.
+Scenarios: both, missing, velocity, nav, fault (default: all five). Each
+stages the repo into a throwaway CraftOS data directory with
+tests/cc/harness.lua as startup.lua, runs the emulator headless, and prints
+/report.txt.
 """
 import pathlib
 import shutil
@@ -50,7 +51,7 @@ def run(exe: str, scenario: str) -> bool:
 
 def main() -> int:
     exe = sys.argv[1]
-    scenarios = sys.argv[2:] or ["both", "missing", "velocity", "nav"]
+    scenarios = sys.argv[2:] or ["both", "missing", "velocity", "nav", "fault"]
     results = [run(exe, s) for s in scenarios]
     return 0 if all(results) else 1
 

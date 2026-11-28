@@ -38,6 +38,18 @@ A.eq(cmd.v.brg, 90, "route add with a bearing")
 A.eq(cmdline.parse("route add home").v.name, "home", "route add a waypoint")
 A.eq(cmdline.parse("rec on").c, "rec_on", "recorder on")
 
+-- debug drops the lift: a plain 'debug' asks the autopilot (which refuses
+-- it in the air), 'debug confirm' is the mode itself.
+cmd = cmdline.parse("debug")
+A.eq(cmd.c, "debug", "debug is a request")
+A.eq(cmd.v, nil, "debug has no value")
+cmd = cmdline.parse("debug confirm")
+A.eq(cmd.c, "mode", "debug confirm sets the mode")
+A.eq(cmd.v, "DEBUG", "debug confirm is mode DEBUG")
+none, err = cmdline.parse("debug now")
+A.eq(none, nil, "debug with another word is refused")
+A.eq(err, "debug | debug confirm", "debug usage")
+
 -- Saved file: bad entries are dropped one by one.
 local n = nav.new(cfg, {
   points = { ok = { x = 1, z = 2 }, bad = { x = "a", z = 2 } },
@@ -49,6 +61,8 @@ A.eq(#n.route, 1, "a route leg without X is dropped")
 local back = n:saved()
 A.eq(back.points.ok.x, 1, "saved waypoints round-trip")
 A.eq(#back.route, 1, "saved route round-trips")
+A.eq(nav.new(cfg):resolve({ x = 1, z = 2, y = 1e6 }).y, nav.Y_MAX, "a leg's Y is clamped to the world top")
+A.eq(nav.new(cfg):resolve({ x = 1, z = 2, y = -500 }).y, nav.Y_MIN, "and to the world bottom")
 
 -- A stop within translate_radius is reached by translation (HOLD at
 -- once); further away the leg starts with CLIMB.

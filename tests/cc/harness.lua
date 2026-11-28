@@ -123,6 +123,8 @@ local held_back = {}
 if scenario == "missing" then
   held_back[cfg.motors.lift_bow_port.name] = true
   held_back.back = true -- the wired modem
+elseif scenario == "fault" then
+  held_back[cfg.motors.lift_bow_port.name] = true
 end
 
 local function visible(name)
@@ -405,16 +407,134 @@ local function missing_script()
   local function either(text) return shows("monitor_4", text) or shows("monitor_5", text) end
   check(either("START-UP FAILED"), "monitors show the flight start-up failure")
   check(either("No wired modem"), "the missing wired modem is reported")
-  check(either("Missing E7 LIFT BOW PORT"), "the missing lift motor is named")
   check(w.writes == 0, "nothing is written to the motors", w.writes)
   dump("missing")
-  held_back = {}
+  held_back.back = nil
   os.queueEvent("peripheral", "back")
-  os.queueEvent("peripheral", cfg.motors.lift_bow_port.name)
   sleep(3)
   check(shows("monitor_4", PFD) and not shows("monitor_4", "START-UP FAILED"),
-    "after attaching it the flight loop starts")
-  dump("attached")
+    "after attaching only the modem the flight loop starts")
+  check(term_shows("MISSING E7 LIFT BOW PORT"), "the terminal names the missing lift motor", term_text())
+  dump("modem attached")
+  held_back = {}
+  os.queueEvent("peripheral", cfg.motors.lift_bow_port.name)
+  sleep(3)
+  check(not term_shows("MISSING E7 LIFT BOW PORT"), "after attaching the motor the line is gone", term_text())
+end
+
+-- Waits up to seconds for cond(); returns the time it took, or nil.
+local function wait_for(cond, seconds)
+  local t0 = os.clock()
+  while os.clock() - t0 < seconds do
+    if cond() then return os.clock() - t0 end
+    sleep(0.1)
+  end
+  return nil
+end
+
+local LIFT_IDS = { "lift_bow_port", "lift_bow_stbd", "lift_stern_port", "lift_stern_stbd" }
+local function lift_mean()
+  local sum = 0
+  for _, id in ipairs(LIFT_IDS) do sum = sum + w.cmd[id] end
+  return sum / #LIFT_IDS
+end
+
+local function fault_script()
+  -- 1. A lift motor missing at boot: the program flies with the rest.
+  sleep(3)
+  check(shows("monitor_4", PFD) and not shows("monitor_4", "START-UP FAILED"),
+    "boots to the PFD with a lift motor missing")
+  local present = function(value)
+    for id, v in pairs(w.cmd) do
+      if id ~= "lift_bow_port" and v ~= value then return false end
+    end
+    return true
+  end
+  type_line("debug")
+  check(wait_for(function() return present(15) end, 10) ~= nil, "debug on the ground puts every present motor at 15")
+  check(w.cmd.lift_bow_port == 0, "the missing motor is never written", w.cmd.lift_bow_port)
+  for i = 1, #"kill" do os.queueEvent("char", ("kill"):sub(i, i)) end
+  os.queueEvent("key", keys.enter, false)
+  local killed = wait_for(function() return present(0) end, 1)
+  check(killed ~= nil, "kill zeroes every present motor within 1 s", tostring(killed))
+  dump("fault: debug and kill with a lift motor missing")
+
+  -- 2. The motor comes back: a normal lift-off.
+  held_back = {}
+  os.queueEvent("peripheral", cfg.motors.lift_bow_port.name)
+  sleep(1)
+  type_line("alt 120")
+  type_line("hover")
+  local reached = wait_y(120, 90)
+  check(reached ~= nil, "after the motor returns the ship lifts off to Y 120", string.format("y %.2f", w.y))
+
+  -- 3. Telemetry raises for 2 s in cruise: safe hold, then back to cruise.
+  type_line("spd 15")
+  type_line("cruise")
+  sleep(3)
+  local push0, lift0 = w.cmd.thrust_port, lift_mean()
+  local get_velocity = ship.getVelocity
+  ship.getVelocity = function() error("velocity unavailable", 0) end
+  local t0, seen, push_min, lift_dev = os.clock(), false, push0, 0
+  while os.clock() - t0 < 2 do
+    seen = seen or term_shows("SHIP TELEMETRY")
+    push_min = math.min(push_min, w.cmd.thrust_port)
+    lift_dev = math.max(lift_dev, math.abs(lift_mean() - lift0))
+    sleep(0.1)
+  end
+  ship.getVelocity = get_velocity
+  check(seen, "the terminal shows SHIP TELEMETRY during the fault", term_text())
+  check(push0 > 0 and push_min < push0, "the pushers fall back during the fault", push0 .. " -> " .. push_min)
+  check(lift_dev <= 0.1 * lift0, "the lift holds within 10 % during the fault",
+    string.format("%.0f off %.0f", lift_dev, lift0))
+  dump("fault: telemetry lost")
+  sleep(20)
+  local speed = math.sqrt(w.vx * w.vx + w.vz * w.vz)
+  check(math.abs(speed - 15) < 1.5, "20 s later CRUISE holds 15 m/s again", string.format("%.2f", speed))
+
+  -- 4. A monitor raises for 1 s: flight goes on, the monitor draws again.
+  -- The MFD only blits rows that changed, so a format press makes it draw
+  -- (and fail) during the fault.
+  local m5 = monitors.monitor_5.obj
+  local write, blit = m5.write, m5.blit
+  m5.write = function() error("monitor gone", 0) end
+  m5.blit = m5.write
+  for y = 1, monitors.monitor_5.h do monitors.monitor_5.rows[y] = string.rep(" ", monitors.monitor_5.w) end
+  local y_dev, display_error = 0, false
+  t0 = os.clock()
+  press("monitor_5", "B3") -- BOMB -> AP
+  while os.clock() - t0 < 1 do
+    display_error = display_error or term_shows("DISPLAY ERROR")
+    y_dev = math.max(y_dev, math.abs(w.y - 120))
+    sleep(0.1)
+  end
+  m5.write, m5.blit = write, blit
+  local back = wait_for(function()
+    y_dev = math.max(y_dev, math.abs(w.y - 120))
+    display_error = display_error or term_shows("DISPLAY ERROR")
+    return screen("monitor_5"):find("%S") ~= nil
+  end, 3)
+  check(display_error, "the terminal reports the display error", term_text())
+  check(back ~= nil, "monitor_5 shows text again within 3 s", tostring(back))
+  check(y_dev < 1, "altitude holds within 1 block while a monitor fails", string.format("%.2f", y_dev))
+  dump("fault: monitor_5 recovered")
+
+  -- 5. Every monitor gone: the terminal still flies the ship.
+  local mons = { "monitor_4", "monitor_5", "monitor_6", "monitor_7", "monitor_9" }
+  for _, name in ipairs(mons) do
+    held_back[name] = true
+    os.queueEvent("peripheral_detach", name)
+  end
+  sleep(0.5)
+  type_line("alt 125")
+  reached = wait_y(125, 60)
+  check(reached ~= nil, "with no monitors 'alt 125' still climbs to 125", string.format("y %.2f", w.y))
+  for y = 1, monitors.monitor_4.h do monitors.monitor_4.rows[y] = string.rep(" ", monitors.monitor_4.w) end
+  held_back = {}
+  for _, name in ipairs(mons) do os.queueEvent("peripheral", name) end
+  local pfd = wait_for(function() return shows("monitor_4", PFD) end, 3)
+  check(pfd ~= nil, "after reattaching, monitor_4 shows the PFD again", screen("monitor_4"):sub(1, 200))
+  dump("fault: monitors back")
 end
 
 local function velocity_script()
@@ -553,7 +673,9 @@ function term_shows(text)
   return term_text():find(text, 1, true) ~= nil
 end
 
-local scripts = { both = both_script, missing = missing_script, velocity = velocity_script, nav = nav_script }
+local scripts = {
+  both = both_script, missing = missing_script, velocity = velocity_script, nav = nav_script, fault = fault_script,
+}
 local ok, err = pcall(parallel.waitForAny,
   physics,
   function() shell.run("/ap3_start.lua") end,

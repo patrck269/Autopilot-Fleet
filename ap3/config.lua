@@ -157,11 +157,17 @@ return {
     turn_yield_drift = 0.5, -- m/s sideways (off target): the turn slows and the sideways force gets the RCS first
     turn_yield_rate = 3,  -- deg/s: turn rate cap while yielding
     yaw_lag = 1.0,        -- s: lead on yaw rate, including the enforced per-motor write interval
+    sway_alert_time = 10, -- s: a sideways brake this long (since engaging or the last turn) with the drift growing raises an alert
   },
 
   -- Identical position and velocity for this many seconds: the ship is not
   -- being simulated (chunk not ticking); control and learning pause.
   freeze_time = 1.0,
+
+  -- A control step that keeps failing (Lua error or no ship telemetry) holds
+  -- the ship safely; after this many seconds of continuous failure the
+  -- computer reboots. The reason is written to crash_file.
+  fault_reboot = 5,
 
   -- NAV: 'goto' and routes (see ap3/nav.lua).
   nav = {
@@ -182,6 +188,7 @@ return {
     settle_time = 3,       -- s settled at a stop before the next leg starts
     max_legs = 20,
     max_points = 30,
+    max_range = 20000,     -- blocks: a leg further than this (from the ship or the previous leg) is refused as a typo
   },
 
   -- Station keeping (HOVER, NAV HOLD, DOCK): see ap3/station.lua.
@@ -209,10 +216,11 @@ return {
   rec = { every = 2, min_free = 100000 }, -- stops itself when the disk has less than min_free bytes
 
   -- Host inbox: commands in terminal syntax, one per line, written into this
-  -- computer's folder on the server host. Replies are appended to log; while
-  -- the inbox was used in the last 'active' s, a status snapshot is written
-  -- every 'poll' s.
-  host = { inbox = "/ap3_host.in", log = "/ap3_host.log", status = "/ap3_host.status", poll = 1, active = 900 },
+  -- computer's folder on the server host. Replies are appended to log (started
+  -- afresh once it is over log_max bytes); while the inbox was used in the
+  -- last 'active' s, a status snapshot is written every 'poll' s.
+  host = { inbox = "/ap3_host.in", log = "/ap3_host.log", status = "/ap3_host.status", poll = 1, active = 900,
+    log_max = 20000 },
 
   -- DEBUG mode RPM for every motor (written to the block as is).
   debug_rpm = 15,
@@ -250,4 +258,5 @@ return {
   rcs_off_file = "/ap3_rcs.off",  -- present while the helm steers (rcs off)
   nav_file = "/ap3_nav.dat",      -- waypoints and the stored route
   rec_file = "/ap3_rec.csv",      -- flight recorder output
+  crash_file = "/ap3_crash.log",  -- why the flight program last restarted or rebooted
 }

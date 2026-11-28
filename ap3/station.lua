@@ -27,16 +27,34 @@ local AXES = { "f", "s" } -- f: along the bow (pushers), s: to starboard (RCS)
 
 -- saved: the calibration table; its `station` = { f =, s = } holds the
 -- absolute strengths (m/s^2 at full, sea-level air density) learned on an
--- earlier flight.
-function M.new(cfg, saved)
+-- earlier flight, at the pusher and RCS caps saved with them
+-- (saved.thrust_cap, saved.rcs_cap). thrust_cap, rcs_cap: the caps now;
+-- prop force goes with RPM^2, so the strengths are scaled by the caps' ratio
+-- squared.
+function M.new(cfg, saved, thrust_cap, rcs_cap)
   local seed = saved and type(saved.station) == "table" and saved.station or nil
   if seed and not (util.finite(seed.f) and seed.f > 0 and util.finite(seed.s) and seed.s > 0) then seed = nil end
-  local self = setmetatable({ c = cfg.station, ix = 0, iz = 0, hist = {}, win = nil, gain = {}, est = {}, seed = seed }, M)
-  for _, k in ipairs(AXES) do
-    self.gain[k] = 1
-    self.est[k] = rls.new({ 1, 0 }, { 4, 0.01 }, cfg.station.learn_forget)
+  if seed then
+    local function scale(old, new)
+      if util.finite(old) and old > 0 and util.finite(new) and new > 0 then return (new / old) ^ 2 end
+      return 1
+    end
+    seed = { f = seed.f * scale(saved.thrust_cap, thrust_cap), s = seed.s * scale(saved.rcs_cap, rcs_cap) }
   end
+  local self = setmetatable({ c = cfg.station, ix = 0, iz = 0, hist = {}, win = nil, gain = {}, est = {}, seed = seed }, M)
+  for _, k in ipairs(AXES) do self:forget(k) end
+  self.seed = seed
   return self
+end
+
+-- Forget one axis' learned strength ("f" or "s"): back to the speed or sway
+-- loop's belief, learned again in flight. Nothing is saved for either axis
+-- until station keeping runs again.
+function M:forget(axis)
+  self.gain[axis] = 1
+  self.est[axis] = rls.new({ 1, 0 }, { 4, 0.01 }, self.c.learn_forget)
+  self.seed = nil
+  self.abs = nil
 end
 
 -- Strengths to save: m/s^2 at full per axis at sea-level density, or nil
@@ -75,6 +93,12 @@ function M:observe(s, now, a_prop)
   local hist = self.hist
   hist[#hist + 1] = { t = now, f = a_prop.f, s = a_prop.s }
   while #hist > 0 and hist[1].t < now - c.delay - 2 * c.learn_window do table.remove(hist, 1) end
+  -- A lost pusher or RCS motor (ap3/actuators.lua group_lost): the modelled
+  -- force no longer matches the props, so nothing is learned.
+  if self.paused then
+    self.win = nil
+    return
+  end
   local w = self.win
   if not w then
     self.win = { t0 = now, vx = s.vx, vz = s.vz }

@@ -38,15 +38,15 @@ function M.modems(P)
   return found
 end
 
-local function device(P, errors, label, name, wanted)
-  if not P.isPresent(name) then
-    errors[#errors + 1] = "Missing " .. label .. " (" .. name .. ")"
-  elseif not has_type(P, name, wanted) then
-    errors[#errors + 1] = label .. " (" .. name .. ") is a " .. tostring(P.getType(name)) .. ", expected " .. wanted
-  end
+-- Is motor id (a cfg.motors key) attached and an electric motor?
+function M.motor_ok(cfg, P, id)
+  local name = cfg.motors[id].name
+  return P.isPresent(name) and has_type(P, name, TYPES.motor) or false
 end
 
 -- env = { peripheral = P, ship = ship API or nil, aero = aero API or nil }
+-- Motors never block flight: the program flies with the ones present (the
+-- motor bank reports the missing ones).
 function M.flight(cfg, env)
   local P = env.peripheral
   local errors, warnings = {}, {}
@@ -62,7 +62,10 @@ function M.flight(cfg, env)
   end
   for _, id in ipairs(actuators.ORDER) do
     local c = cfg.motors[id]
-    device(P, errors, c.label, c.name, TYPES.motor)
+    if P.isPresent(c.name) and not has_type(P, c.name, TYPES.motor) then
+      warnings[#warnings + 1] = c.label .. " (" .. c.name .. ") is a " .. tostring(P.getType(c.name))
+        .. ", expected " .. TYPES.motor
+    end
   end
   -- The bomb bay never blocks flight: missing relays are warnings.
   local b = cfg.bombs
@@ -148,7 +151,7 @@ function M.command(cfg, env)
     end
   end
   if #names == 0 then
-    errors[#errors + 1] = "No MFD monitors found"
+    warnings[#warnings + 1] = "No MFD monitors found: terminal only"
   end
   return errors, warnings, names
 end

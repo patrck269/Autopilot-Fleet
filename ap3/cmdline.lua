@@ -10,7 +10,7 @@ M.HELP = {
   "cruise      altitude + bearing + speed",
   "stby        autopilot off (lift left as is)",
   "kill        cut every motor to 0",
-  "debug       every prop at +15 RPM (drops!)",
+  "debug       every prop at +15 RPM (drops! confirm)",
   "sync        targets = current alt/heading",
   "recal       forget the hover calibration",
   "rcs check   find each RCS corner (HOVER)",
@@ -43,7 +43,7 @@ function M.help_view(top, size)
   return lines, top, page, pages
 end
 
-local MODES = { hover = "HOVER", h = "HOVER", cruise = "CRUISE", c = "CRUISE", stby = "STBY", standby = "STBY", off = "STBY", kill = "KILL", debug = "DEBUG" }
+local MODES = { hover = "HOVER", h = "HOVER", cruise = "CRUISE", c = "CRUISE", stby = "STBY", standby = "STBY", off = "STBY", kill = "KILL" }
 local VALUES = { alt = "alt", a = "alt", y = "alt", brg = "brg", b = "brg", hdg = "brg", spd = "spd", s = "spd", speed = "spd" }
 
 -- A destination from words[i..]: X Z [Y] [BRG] or a waypoint name.
@@ -72,6 +72,12 @@ function M.parse(line)
   if head == "help" or head == "?" then return "help", tonumber(words[2]) end
   if MODES[head] then return { c = "mode", v = MODES[head] } end
   if head == "sync" or head == "recal" or head == "drop" or head == "reload" then return { c = head } end
+  -- In the air the autopilot refuses a plain 'debug' (it drops the lift).
+  if head == "debug" then
+    if words[2] == nil then return { c = "debug" } end
+    if words[2] == "confirm" and words[3] == nil then return { c = "mode", v = "DEBUG" } end
+    return nil, "debug | debug confirm"
+  end
   if head == "rcs" then
     if words[2] == nil or words[2] == "check" then return { c = "rcs_check" } end
     if words[2] == "apply" then return { c = "rcs_apply" } end

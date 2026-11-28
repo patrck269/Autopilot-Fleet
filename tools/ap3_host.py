@@ -17,14 +17,27 @@ import time
 
 
 def send(folder, lines, timeout=10.0):
+    inbox = folder / "ap3_host.in"
+    # An inbox still waiting from an earlier send means the flight loop is
+    # not reading it: writing over it would lose those commands.
+    end = time.monotonic() + 3.0
+    while inbox.exists():
+        if time.monotonic() >= end:
+            print("inbox not consumed: is the computer running?")
+            return 1
+        time.sleep(0.1)
     log = folder / "ap3_host.log"
     before = log.stat().st_size if log.exists() else 0
     tmp = folder / "ap3_host.in.tmp"
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, folder / "ap3_host.in")
+    os.replace(tmp, inbox)
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if log.exists() and log.stat().st_size > before:
+        size = log.stat().st_size if log.exists() else 0
+        if size < before:
+            # The computer started the log afresh (host.log_max).
+            before = 0
+        if size > before:
             with open(log, encoding="utf-8", errors="replace") as f:
                 f.seek(before)
                 got = [ln for ln in f.read().splitlines() if ln.strip()]
@@ -36,14 +49,26 @@ def send(folder, lines, timeout=10.0):
     return 1
 
 
+def read_file(path):
+    """The file's text, or None. A save replaces the file in two steps, so a
+    missing file is tried again a few times."""
+    for attempt in range(3):
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            if attempt < 2:
+                time.sleep(0.05)
+    return None
+
+
 def main():
     folder = pathlib.Path(sys.argv[1])
     action = sys.argv[2]
     if action == "send":
         return send(folder, sys.argv[3:])
     name = {"status": "ap3_host.status", "log": "ap3_host.log"}[action]
-    path = folder / name
-    print(path.read_text(encoding="utf-8", errors="replace") if path.exists() else f"no {name} yet")
+    text = read_file(folder / name)
+    print(text if text is not None else f"no {name} yet")
     return 0
 
 

@@ -91,10 +91,11 @@ function M.new(cfg, devices, clock)
 end
 
 -- Read the current speeds so the first writes slew from where the ship is.
-function M:seed()
+-- With only set, just that channel (a motor that came back).
+function M:seed(only)
   for _, id in ipairs(M.ORDER) do
     local c = self.ch[id]
-    if c.dev and c.dev.getSpeed then
+    if (only == nil or id == only) and c.dev and c.dev.getSpeed then
       local ok, v = pcall(c.dev.getSpeed)
       if ok and util.finite(v) then
         c.applied = util.round(v * c.sign)
@@ -104,10 +105,20 @@ function M:seed()
   end
 end
 
+-- dev nil: the motor is gone. Its last RPM stays in applied (a cut control
+-- line leaves the motor spinning), so the model keeps counting its push.
 function M:set_device(id, dev)
   local c = self.ch[id]
   c.dev = dev
-  if dev == nil then c.applied = nil end
+  if dev == nil then c.fault = nil end
+end
+
+-- Is any motor of group name gone?
+function M:group_lost(name)
+  for _, id in ipairs(M.GROUPS[name]) do
+    if self.ch[id].dev == nil then return true end
+  end
+  return false
 end
 
 function M:set(id, rpm)
@@ -122,7 +133,10 @@ end
 
 -- Emergency: every motor to zero, ignoring pacing.
 function M:kill()
-  for _, id in ipairs(M.ORDER) do self.ch[id].desired = 0 end
+  for _, id in ipairs(M.ORDER) do
+    self.ch[id].desired = 0
+    self.ch[id].kill_at = nil
+  end
   self.urgent = true
   self.batch = {}
 end
@@ -211,7 +225,7 @@ local function write(self, c, v, now)
     c.applied = v
     c.fault = nil
   else
-    c.applied = nil
+    -- The motor still turns at its last known RPM: keep slewing from there.
     c.fault = tostring(err)
   end
   return c.id
@@ -248,13 +262,21 @@ end
 -- setSpeed runs on the server thread, so in game this call yields.
 function M:service(now)
   self:spin(now)
-  -- Emergency zeros first.
+  -- Emergency zeros first. A motor whose write fails is retried every 0.5 s
+  -- without holding up the others.
   if self.urgent then
+    local pending = false
     for _, id in ipairs(M.ORDER) do
       local c = self.ch[id]
-      if c.dev and c.applied ~= 0 and c.desired == 0 then return write(self, c, 0, now) end
+      if c.dev and c.applied ~= 0 and c.desired == 0 then
+        if now - (c.kill_at or -math.huge) >= 0.5 then
+          c.kill_at = now
+          return write(self, c, 0, now)
+        end
+        pending = true
+      end
     end
-    self.urgent = false
+    self.urgent = pending
   end
 
   -- A running group batch goes on, one motor per tick, with the values
@@ -317,7 +339,11 @@ function M:alerts(now)
   local list = {}
   for _, id in ipairs(M.ORDER) do
     local c = self.ch[id]
-    if c.dev == nil then list[#list + 1] = "MISSING " .. c.label end
+    if c.dev == nil and c.applied ~= nil then
+      list[#list + 1] = string.format("LOST %s AT %.0f RPM", c.label, c.applied)
+    elseif c.dev == nil then
+      list[#list + 1] = "MISSING " .. c.label
+    end
     if c.fault then list[#list + 1] = c.label .. " WRITE FAILED" end
   end
   return list

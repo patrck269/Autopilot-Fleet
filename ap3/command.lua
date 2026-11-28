@@ -9,64 +9,38 @@ local cmdline = require("ap3.cmdline")
 
 local M = {}
 
-local function paint_errors(P, cfg, errors, warnings)
-  local lines = { { "AUTOPILOT 3.0 COMMAND: START-UP CHECK FAILED", colors.red } }
-  for _, e in ipairs(errors) do lines[#lines + 1] = { "ERROR: " .. e, colors.red } end
-  for _, w in ipairs(warnings) do lines[#lines + 1] = { "WARN:  " .. w, colors.orange } end
-  lines[#lines + 1] = { "Checking again when a peripheral is attached.", colors.lightGray }
-  local targets = { term }
-  for _, name in ipairs(cfg.monitors or {}) do
-    if P.isPresent(name) and P.getType(name) == "monitor" then targets[#targets + 1] = P.wrap(name) end
-  end
-  for _, t in ipairs(targets) do
-    if t ~= term and t.setTextScale then t.setTextScale(cfg.monitor_scale) end
-    t.setBackgroundColor(colors.black)
-    t.clear()
-    for i, l in ipairs(lines) do
-      t.setCursorPos(1, i)
-      t.setTextColor(l[2])
-      t.write(l[1])
-    end
-  end
-  term.setTextColor(colors.white)
-end
-
 -- opts = { link = link object }
 function M.run(cfg, opts)
   local P = peripheral
   local link = opts.link
   local env = { peripheral = P }
-  local errors, warnings, names
+  -- Nothing here is required: without monitors the terminal still commands.
+  local errors, warnings, names = checks.command(cfg, env)
 
-  local function wait_peripheral()
-    local timer = os.startTimer(2)
-    while true do
-      local ev = os.pullEvent()
-      if ev == "peripheral" or ev == "peripheral_detach" or ev == "timer" then break end
-    end
-    os.cancelTimer(timer)
-  end
-
-  while true do
-    errors, warnings, names = checks.command(cfg, env)
-    if #errors == 0 then break end
-    paint_errors(P, cfg, errors, warnings)
-    wait_peripheral()
-  end
-
+  -- Pages per monitor name. Entries of monitors that are gone are kept, so
+  -- a monitor that comes back shows its pages again.
+  local layout = store.load(cfg.mfd_file) or {}
   local mgr
+  local function remember()
+    for name, state in pairs(mgr:layout_state()) do layout[name] = state end
+  end
   local function build()
+    if mgr then remember() end
     local displays = {}
     for _, name in ipairs(names) do
       local mon = P.wrap(name)
-      mon.setTextScale(cfg.monitor_scale)
-      mon.setBackgroundColor(colors.black)
-      mon.clear()
-      local w, h = mon.getSize()
-      displays[#displays + 1] = { name = name, mon = mon, w = w, h = h }
+      local ok, w, h = false, nil, nil
+      if mon then
+        ok, w, h = pcall(function()
+          mon.setTextScale(cfg.monitor_scale)
+          mon.setBackgroundColor(colors.black)
+          mon.clear()
+          return mon.getSize()
+        end)
+      end
+      if ok then displays[#displays + 1] = { name = name, mon = mon, w = w, h = h } end
     end
-    local saved = mgr and mgr:layout_state() or store.load(cfg.mfd_file)
-    mgr = mfd.new(displays, pages.LIST, saved)
+    mgr = mfd.new(displays, pages.LIST, layout)
   end
   build()
 
@@ -83,6 +57,30 @@ function M.run(cfg, opts)
     link:send_command({ c = c, v = v, seq = seq })
     ctx.reply = "sent " .. c .. ((v ~= nil and type(v) ~= "table") and (" " .. tostring(v)) or "")
     return true
+  end
+
+  -- Monitors again from scratch (zero is allowed: the terminal still works).
+  local function rescan()
+    local errs, warns, found = checks.command(cfg, env)
+    ctx.local_errors, ctx.local_warnings, warnings = errs, warns, warns
+    names = found
+    build()
+  end
+
+  -- A monitor that raises (removed mid-draw, its chunk unloading) must not
+  -- stop the command center: the error is shown on the terminal and the
+  -- monitors are scanned again, at most every 2 s.
+  local last_rescan = -math.huge
+  local function display(fn, ...)
+    local ok, res = pcall(fn, ...)
+    if ok then return res end
+    if res == "Terminated" then error(res, 0) end
+    ctx.reply = "DISPLAY ERROR: " .. tostring(res)
+    if fn ~= rescan and ctx.now - last_rescan >= 2 then
+      last_rescan = ctx.now
+      display(rescan)
+    end
+    return nil
   end
 
   local prompt = cmdline.prompt()
@@ -175,26 +173,24 @@ function M.run(cfg, opts)
       ctx.reply = (msg.ok and "" or "REJECTED: ") .. tostring(msg.text)
     elseif ev[1] == "timer" and ev[2] == redraw then
       redraw = os.startTimer(0.2)
-      mgr:draw_all(ctx)
+      display(mgr.draw_all, mgr, ctx)
       if ctx.now - term_at >= 0.5 then
         term_at = ctx.now
         draw_terminal()
       end
     elseif ev[1] == "monitor_touch" then
-      local changed = mgr:touch(ev[2], ev[3], ev[4], ctx)
-      if changed == "layout" then store.save(cfg.mfd_file, mgr:layout_state()) end
-      if changed then mgr:draw_all(ctx) end
+      local changed = display(mgr.touch, mgr, ev[2], ev[3], ev[4], ctx)
+      if changed == "layout" then
+        remember()
+        store.save(cfg.mfd_file, layout)
+      end
+      if changed then display(mgr.draw_all, mgr, ctx) end
     elseif ev[1] == "monitor_resize" then
       build()
-      mgr:draw_all(ctx)
+      display(mgr.draw_all, mgr, ctx)
     elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then
-      local errs, warns, found = checks.command(cfg, env)
-      ctx.local_errors, ctx.local_warnings, warnings = errs, warns, warns
-      if #found > 0 then
-        names = found
-        build()
-        mgr:draw_all(ctx)
-      end
+      display(rescan)
+      display(mgr.draw_all, mgr, ctx)
     elseif help_top and (ev[1] == "mouse_scroll"
       or (ev[1] == "key" and (ev[2] == keys.up or ev[2] == keys.down or ev[2] == keys.pageUp or ev[2] == keys.pageDown))) then
       local size = help_size()
