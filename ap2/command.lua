@@ -232,8 +232,10 @@ function M.run(cfg, opts)
         if changed then mgr:draw_all(ctx) end
       end)
     elseif ev[1] == "monitor_resize" then
+      -- Scanned again: with monitor_min_blocks a monitor that has grown
+      -- (its blocks joined up after loading) may now be an MFD.
       display(function()
-        build()
+        rescan()
         mgr:draw_all(ctx)
       end)
     elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then

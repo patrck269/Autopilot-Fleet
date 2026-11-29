@@ -116,6 +116,17 @@ local function one_name_per_screen(P, names)
   return keep, dropped
 end
 
+-- A monitor's size in blocks, from its size in characters at its text
+-- scale (CC:Tweaked's ServerMonitor: a 0.3125-block border, characters 6/64
+-- by 9/64 of a block at scale 1). nil if the monitor does not answer.
+function M.monitor_blocks(m)
+  local ok, w, h = pcall(m.getSize)
+  local ok2, scale = pcall(m.getTextScale)
+  if not (ok and ok2 and w and h and scale) then return nil end
+  local border = 2 * (2 + 0.5) / 16
+  return math.floor(w * 6 * scale / 64 + border + 0.5), math.floor(h * 9 * scale / 64 + border + 0.5)
+end
+
 -- Returns errors, warnings, list of monitor names to use.
 function M.command(cfg, env, role)
   local P = env.peripheral
@@ -127,10 +138,24 @@ function M.command(cfg, env, role)
   local names = {}
   local wanted = cfg.monitors or {}
   if #wanted == 0 then
+    local min = cfg.monitor_min_blocks
+    local small = {}
     for _, name in ipairs(P.getNames()) do
-      if has_type(P, name, "monitor") then names[#names + 1] = name end
+      if has_type(P, name, "monitor") then
+        local bw, bh
+        if min then bw, bh = M.monitor_blocks(P.wrap(name)) end
+        if min and not (bw and bw >= min[1] and bh >= min[2]) then
+          small[#small + 1] = name .. (bw and (" " .. bw .. "x" .. bh) or "")
+        else
+          names[#names + 1] = name
+        end
+      end
     end
     table.sort(names)
+    if #small > 0 then
+      table.sort(small)
+      warnings[#warnings + 1] = "Not MFDs (under " .. min[1] .. "x" .. min[2] .. " blocks): " .. table.concat(small, ", ")
+    end
   else
     for _, name in ipairs(wanted) do
       if P.isPresent(name) and has_type(P, name, "monitor") then

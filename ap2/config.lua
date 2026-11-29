@@ -27,9 +27,11 @@ return {
 
   -- Command center monitors used as MFDs, in display order. SWAP exchanges
   -- displays 1<->2 and 3<->4 (an odd last display swaps with display 1).
-  -- An empty list uses every attached monitor.
+  -- An empty list uses every attached monitor, or with monitor_min_blocks
+  -- = { w, h } every attached monitor at least w blocks wide and h high.
   monitors = { "monitor_4", "monitor_5", "monitor_6", "monitor_7" },
   monitor_scale = 0.5,
+  monitor_min_blocks = nil,
 
   -- Every this many seconds each MFD is written in full. A player who joins
   -- (or comes into range of the ship) can miss the screen contents: the

@@ -17,7 +17,7 @@ Needs CC: Tweaked and CC:VS (`ship` and `aero` APIs) on the ship's computers.
 | `Create_Speedometer_1` | Main engine speed | |
 | `Create_Stressometer_2` | Main engine stress | |
 
-Names, caps, and a per-controller `sign` flip are in `ap2/config.lua`. The MFD monitors default to `monitor_4` through `monitor_7`.
+Names, caps, and a per-controller `sign` flip are in `ap2/config.lua`. The MFD monitors default to `monitor_4` through `monitor_7`. With `monitors = {}` every attached monitor is an MFD; add `monitor_min_blocks = { 2, 2 }` to use only those at least 2 blocks wide and 2 high (SYS lists the smaller ones, and a monitor that grows past the size becomes an MFD).
 
 ## Install
 
