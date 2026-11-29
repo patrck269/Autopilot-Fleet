@@ -98,6 +98,7 @@ Each monitor is one MFD with option-select buttons around the edge. Top-row and 
 - The layout is saved and comes back after a reboot.
 - A monitor reached under two names (touching the computer and also wired to a modem) carries one MFD; SYS lists the second name.
 - Pages fit any monitor size: they draw only inside the area between the buttons, and on narrow monitors (two blocks wide) AP, CAL, PFD and HSI move their extra columns onto extra lines.
+- Every 5 s each MFD is written in full (`monitor_refresh`), so a player who joins or comes into range sees every page within 5 s. Without it a page that does not change could stay blank for them: the client holds ship chunks back until it knows the ship and drops monitor contents that arrive meanwhile.
 
 | Page | Shows |
 |---|---|

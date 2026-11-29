@@ -31,6 +31,13 @@ return {
   monitors = { "monitor_4", "monitor_5", "monitor_6", "monitor_7" },
   monitor_scale = 0.5,
 
+  -- Every this many seconds each MFD is written in full. A player who joins
+  -- (or comes into range of the ship) can miss the screen contents: the
+  -- client holds ship chunks back until it knows the ship and drops monitor
+  -- data that arrives meanwhile. A screen that never changes would stay
+  -- blank for them until this rewrite.
+  monitor_refresh = 5,
+
   -- Ship-local axes as they were when the hull was assembled. forward points
   -- out of the bow, up out of the deck. Compass bearing: 0 = north (-Z),
   -- 90 = east (+X), 180 = south, 270 = west. forward is only the first
