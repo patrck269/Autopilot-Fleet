@@ -173,6 +173,8 @@ function M:enter_hold(leg, s)
   -- point. Handing over at speed carried the hull 10 blocks past it.
   self.station_on = false
   self.brake_brg = util.round(s.hdg) % 360
+  -- The brake's speed target only falls, from the speed the hull has now.
+  self.brake_v = math.max(s.v_fwd or 0, 0)
 end
 
 -- Start leg self.i from state s. Fly-throughs already inside pass_radius
@@ -321,7 +323,16 @@ function M:step(s, now, push, rested)
     if self.station_on then
       cmd = { alt = alt, brg = self.hold_brg, spd = 0, station = { x = leg.x, z = leg.z } }
     else
-      cmd = { alt = alt, brg = self.brake_brg, spd = 0, rate = CATCH * c.brake_accel, side = 0 }
+      -- The brake goes on down the transit's stopping profile (on the
+      -- distance still ahead along the bow) instead of stepping to 0: a
+      -- stop asked for at capture braked harder than the profile, the
+      -- pushers could not unwind that brake in time, and in game the hull
+      -- stopped, then backed 15 blocks away from the point. The target
+      -- never rises: a hull the brake pushed back, or one that entered HOLD
+      -- slowly, is not driven at the point (station keeping does that).
+      local v = math.sqrt(2 * c.brake_accel * math.max(along - c.stop_margin, 0))
+      self.brake_v = math.min(self.brake_v, v)
+      cmd = { alt = alt, brg = self.brake_brg, spd = self.brake_v, rate = CATCH * c.brake_accel, side = 0 }
     end
     if self.phase == "HOLD" then
       local settled = d <= c.arrive and math.abs(util.wrap180(self.hold_brg - s.hdg)) <= 2

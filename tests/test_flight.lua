@@ -799,7 +799,8 @@ do
   check(gs_there >= 5, "does not stop at the fly-through waypoint",
     string.format("%.2f m/s at %.1f blocks", gs_there, closest))
   check(low >= FLOOR - 1.5, "both legs cruise at " .. FLOOR, string.format("min %.2f", low))
-  check(arrived ~= nil and flat(sim, 200, 200) <= 0.5 and math.abs(util.wrap180(sim.s.hdg - 180)) <= 2
+  -- The bearing is held with the hover deadzone, like every hover (HDG_HOVER).
+  check(arrived ~= nil and flat(sim, 200, 200) <= 0.5 and math.abs(util.wrap180(sim.s.hdg - 180)) <= HDG_HOVER
     and math.abs(sim.s.y - 200) <= 1.0,
     "ARRIVED at the last leg, bearing 180, back down at Y 200",
     string.format("d %.2f hdg %.2f y %.2f arrived %s", flat(sim, 200, 200), sim.s.hdg, sim.s.y, tostring(arrived)))
@@ -1217,6 +1218,33 @@ do
   end
   check(worst > 0.99, "the bow stays +X for 180 s of turns", string.format("worst dot %.3f, now %s", worst,
     util.axis_name(sim.tel.forward)))
+end
+
+print("56. NAV stop: the brake does not back the hull away from the point")
+-- In game (Y 500, pushers about 1.5x the model's) the hull entered HOLD 8
+-- blocks short at 2.5 m/s; the stop that was asked for there braked harder
+-- than the transit profile, the paced pushers could not unwind it in time
+-- and the hull backed 15 blocks away at up to 2.6 m/s. In this model the
+-- old brake backed it 8.3 blocks at up to 1.6 m/s.
+do
+  local sim = trip_hull({ psi = 90, y = 500, thrust_full = 50,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 }, A = 50, Dn = 0.1, thrust_cap = 10000 } })
+  local tx, tz = sim.w.x + 800, sim.w.z
+  assert(sim.ap:command({ c = "goto", v = { x = tx, z = tz, y = 500, brg = 90 } }, sim.s))
+  local peak, retreat, slowest, arrived = -math.huge, 0, 0, nil
+  sim.run(300, function(s2, s)
+    local ph = s2.ap.nav.phase
+    if ph == "HOLD" or ph == "ARRIVED" then
+      peak = math.max(peak, s2.w.x)
+      retreat = math.max(retreat, peak - s2.w.x)
+      slowest = math.min(slowest, s.v_fwd)
+      if ph == "ARRIVED" then arrived = arrived or s2.w.t end
+    end
+  end)
+  check(retreat < 2, "backs away from the point under 2 blocks (8.3 before)", string.format("%.2f", retreat))
+  check(slowest > -0.5, "never reverses faster than 0.5 m/s (1.6 before)", string.format("%.2f m/s", slowest))
+  check(arrived ~= nil and flat(sim, tx, tz) < 0.5, "ARRIVED on the point",
+    string.format("%s, off %.2f", tostring(arrived), flat(sim, tx, tz)))
 end
 
 print(failures == 0 and "ALL FLIGHT CHECKS PASSED" or (failures .. " FLIGHT CHECK(S) FAILED"))

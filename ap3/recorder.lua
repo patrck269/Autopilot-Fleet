@@ -7,7 +7,12 @@ local M = {}
 M.__index = M
 
 M.HEADER = "t,mode,x,y,z,vx,vy,vz,hdg,pitch,roll,yaw_rate,tgt_alt,tgt_brg,spd_tgt,v_ref,"
-  .. "alt_phase,hdg_active,sway_active,nav_phase,lbp,lbs,lsp,lss,rbp,rbs,rsp,rss,pp,ps"
+  .. "alt_phase,hdg_active,sway_active,nav_phase,lbp,lbs,lsp,lss,rbp,rbs,rsp,rss,pp,ps,"
+  .. "rho,yaw_b,hdg_int,hdg_rcmd,spd_phase,d_rbp,d_rbs,d_rsp,d_rss,d_pp,d_ps"
+
+-- Columns after the RPM on the motors: the RPM the autopilot asked for
+-- (the motors get it paced and slew-limited).
+local DESIRED = { "bow_port", "bow_stbd", "stern_port", "stern_stbd", "thrust_port", "thrust_stbd" }
 
 function M.new(cfg)
   return setmetatable({ cfg = cfg, h = nil, rows = 0, full = false, n = 0 }, M)
@@ -58,6 +63,14 @@ function M:sample(now, s, ap, bank)
     ap.alt.phase or "", flag(ap.hdg.active), flag(ap.hdg.sway_active), ap.nav.phase or "",
   }
   for _, id in ipairs(actuators.ORDER) do row[#row + 1] = num("%.0f", bank:applied(id)) end
+  -- Air density, the learned turning strength (deg/s^2 at full RCS, sea
+  -- level), the heading loop's integral and yaw-rate command, speed phase.
+  row[#row + 1] = num("%.4f", s.rho)
+  row[#row + 1] = num("%.2f", ap.hdg:authority())
+  row[#row + 1] = num("%.3f", ap.hdg.integ)
+  row[#row + 1] = num("%.2f", ap.hdg.r_cmd)
+  row[#row + 1] = ap.spd.phase or ""
+  for _, id in ipairs(DESIRED) do row[#row + 1] = num("%.0f", bank.ch[id].desired) end
   self.h.writeLine(table.concat(row, ","))
   self.rows = self.rows + 1
   if self.rows % 10 == 0 then self.h.flush() end
