@@ -17,12 +17,21 @@
 -- (|u| >= learn_min_force) are fitted: with almost no turn force, a yaw from
 -- anything else (an off-centre rear thrust line, a bump) would be credited to
 -- the RCS and inflate b, and the smaller commands that follow can never
--- correct it. Commands are computed as an acceleration and divided by b.
+-- correct it. Windows in which the pushers' force moved by more than
+-- learn_thrust_step, and the window after (the props lag the modelled spin
+-- by the ~8 tick write delay), are not fitted either: the off-centre thrust
+-- line's torque changes with the push while the heading loop's RCS answers
+-- it, which reads as RCS force turning the hull the other way. In game this
+-- took b from 294 to its floor in 1.2 s as the pushers came off full.
+-- Commands are computed as an acceleration and divided by b.
 --
 -- Heading: bearing error sets a yaw-rate command; a PI loop on yaw rate gives
--- the yaw acceleration. The integral holds off steady torques such as a rear
--- thrust line that misses the centre of mass. A correction starts past the
--- deadzone and stops within settle_deg; in between the learned trim is held.
+-- the yaw acceleration, plus the learned damping times the commanded rate
+-- (the torque that keeps a turn going). The integral holds off steady
+-- torques such as a rear thrust line that misses the centre of mass; it does
+-- not build during a turn whose rate the turn profile limits. A correction
+-- starts past the deadzone and stops within settle_deg; in between the
+-- learned trim is held.
 --
 -- Sideslip: the brake holds sideways velocity at 0 outside station keeping
 -- (which sets the sideways force itself, ap3/station.lua). An error past
@@ -68,7 +77,7 @@ function M.new(cfg, saved, sea_rho)
     c = c, loaded = loaded, sea = sea_rho or 1,
     -- Wide starting variance: the real strength may be many times the guess.
     yaw = rls.new({ guess, 0.1 }, { math.max(100, 100 * guess * guess), 0.25 }, 0.95),
-    integ = 0, err = 0, r_cmd = 0, win = nil,
+    integ = 0, err = 0, r_cmd = 0, win = nil, turning = false,
     active = true, sway_active = false, drift = 0,
   }, M)
 end
@@ -86,28 +95,38 @@ end
 -- Engaging a mode or switching the bow axis: start the loops afresh.
 function M:reset()
   self.integ = 0
+  self.turning = false
   self.sway_active = false
   self.sway_t, self.sway_growing = nil, false
 end
 
 -- Learn the turning authority from 0.5 s windows. u is the turn force the
--- props are really applying.
-function M:observe(s, u, now)
+-- props are really applying; thrust the pushers' force (normalised, the
+-- modelled spin).
+function M:observe(s, u, now, thrust)
   local w = self.win
   if w == nil then
-    self.win = { t0 = now, r0 = s.yaw_rate, u = 0, r = 0, n = 0 }
+    self.win = { t0 = now, r0 = s.yaw_rate, u = 0, r = 0, n = 0, flo = thrust, fhi = thrust }
     return
   end
   w.u, w.r, w.n = w.u + u, w.r + s.yaw_rate, w.n + 1
+  w.flo, w.fhi = math.min(w.flo, thrust), math.max(w.fhi, thrust)
   local span = now - w.t0
   if span < 0.5 then return end
-  self.win = { t0 = now, r0 = s.yaw_rate, u = 0, r = 0, n = 0 }
+  local moved = w.fhi - w.flo > self.c.learn_thrust_step
+  self.win = { t0 = now, r0 = s.yaw_rate, u = 0, r = 0, n = 0, flo = thrust, fhi = thrust, after = moved }
+  if moved or w.after then return end
 
   local mu, mr = w.u / w.n, w.r / w.n
   if math.abs(mu) < self.c.learn_min_force then return end
   local l = self.yaw
+  local b0 = l.t[1]
   l:update({ mu * self:density(s), -mr }, (s.yaw_rate - w.r0) / span)
-  l.t[1] = util.clamp(l.t[1], self.c.min_authority, self.c.max_authority)
+  -- A strength believed too low divides every command by too little: at the
+  -- floor in game the RCS swung between full pairs. One window may take at
+  -- most learn_max_fall of it away (a real drop still shows within seconds);
+  -- a rise is not limited (too high only makes the loop gentle).
+  l.t[1] = util.clamp(l.t[1], math.max(self.c.min_authority, b0 * (1 - self.c.learn_max_fall)), self.c.max_authority)
   if l.t[2] < 0 then l.t[2] = 0 end
 end
 
@@ -144,19 +163,35 @@ function M:command(s, bearing, dt, deadzone, sway, pending)
   local u
   if not self.active then
     self.r_cmd = 0
+    self.turning = false
     u = util.clamp(self.integ / b, -1, 1)
   else
     local decel = math.min(c.yaw_accel, 0.5 * b)
     local r_cmd = util.sign(err) * math.min(max_rate, c.bearing_gain * dist, math.sqrt(2 * decel * dist))
     local r_err = r_cmd - rate
+    -- The torque that keeps the hull turning at r_cmd against its yaw
+    -- damping (learned with the strength, so their ratio is what counts).
+    local keep = self.yaw.t[2] * r_cmd
+    -- A turn whose rate the profile limits (max rate or the planned
+    -- deceleration, not the bearing gain) is a large turn in progress, and
+    -- it lasts until the hull has stopped turning: its rate error is the
+    -- hull's resistance to turning and the lag of the props, not a steady
+    -- torque, so the integral does not build (it keeps the trim from before
+    -- the turn). In game it sat at its limit through a whole 130 deg turn
+    -- and took 10 s to unwind past the bearing: 10.8 deg of overshoot.
+    if math.abs(r_cmd) < c.bearing_gain * dist - 1e-9 then
+      self.turning = true
+    elseif math.abs(s.yaw_rate) < c.settle_rate then
+      self.turning = false
+    end
     local int_gain = c.int_gain
     if s.gs > c.high_speed then int_gain = int_gain * c.high_speed_gain end
     local grown = util.clamp(self.integ + int_gain * r_err * dt, -c.int_limit, c.int_limit)
     -- No wind-up while the output is pinned at its limit.
-    local u_try = (grown + c.rate_gain * r_err) / b
-    if math.abs(u_try) < 1 or math.abs(grown) < math.abs(self.integ) then self.integ = grown end
+    local u_try = (grown + keep + c.rate_gain * r_err) / b
+    if not self.turning and (math.abs(u_try) < 1 or math.abs(grown) < math.abs(self.integ)) then self.integ = grown end
     self.r_cmd = r_cmd
-    u = util.clamp((self.integ + c.rate_gain * r_err) / b, -1, 1)
+    u = util.clamp((self.integ + keep + c.rate_gain * r_err) / b, -1, 1)
   end
   self.err = err
 

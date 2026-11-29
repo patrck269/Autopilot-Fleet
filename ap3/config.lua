@@ -86,6 +86,18 @@ return {
     cal_max_vy = 15,      -- samples taken only while |vy| is below this, m/s
     liftoff_step = 0.88,  -- grounded and asked to climb: k *= this per window (+6.6% RPM)
     liftoff_accel = 1.0,  -- climb acceleration asked for while still on the ground, m/s^2
+    -- Lift lost to the climb: the props climb into their own air. In game
+    -- (2026-11-28, Y 200-550) a corner's lift fell to 0.64 of its hover
+    -- value at 5.7 m/s up and rose to 1.11 at 1 m/s down: hover lift /
+    -- (1 + 0.1 * vy) at every RPM and density. Unmodelled, k learned on the
+    -- climb was 37 % low and the capture at Y 550 overshot 4 blocks. The
+    -- loss is learned on the first steady climb of each flight (0.096 from
+    -- that recording). Start from 0: a guess above the hull's real loss
+    -- drives the climb on (a light hull in the model flew off to Y 6000).
+    climb_loss = 0,       -- share of hover lift lost per m/s of climb at start (then learned): lift = hover lift / (1 + climb_loss * vy)
+    climb_loss_max = 0.2, -- the learned climb loss stays within 0 .. this
+    loss_vy = 2,          -- steady calibration windows faster than this (m/s) learn the climb loss, slower ones set the k it is learned against
+    loss_lead = 0.75,     -- the lift share is taken for the speed this many s ahead at the commanded acceleration (one lift write a second)
   },
 
   -- Four-corner levelling: the lift corners are trimmed apart to hold pitch
@@ -98,7 +110,11 @@ return {
     max = 35,             -- hard speed cap, m/s
     cap_margin = 0.5,     -- the speed reference stops this far under the cap
     ramp_time = 14,       -- reference reaches the new target in this many s (requirement: within 15 s)
-    stop_time = 10.8,     -- a stop's reference reaches 0 in this many s; braking ends within 15 s
+    -- A stop's reference reaches 0 in this many s; braking ends within 15 s.
+    -- At 10.8 a 35 -> 0 stop in the model ended in 13.7-16.4 s depending on
+    -- when it was asked for (the pushers need ~5 s to spin up the brake);
+    -- at 9.8 in 13.5-14.3 s.
+    stop_time = 9.8,
     min_ramp = 0.3,       -- slowest reference ramp, m/s^2
     vel_gain = 1.0,       -- (m/s^2) per m/s of predicted speed error
     thrust_lag = 1.2,     -- minimum preview horizon; grows if paced RPM ramp-down needs longer
@@ -152,6 +168,16 @@ return {
     -- These keep the absolute forces they had at the 4000 RPM cap: force
     -- goes with RPM squared, so at 15000 the shares are (4000/15000)^2 of them.
     learn_min_force = 0.00053, -- same absolute learning force as 3% at 2000 RPM
+    -- Pusher force change (share of full) in a 0.5 s window that stops the
+    -- turning strength being learned from it and the next one: about 700 RPM
+    -- from rest, under 0.1 m/s^2 of push at Y 550 (the trip reached 4.6 m/s^2
+    -- at 5051 RPM there). A paced ramp near 5000 RPM moves ~0.08 a window; in
+    -- game one took the learned strength from 294 to its floor.
+    learn_thrust_step = 0.005,
+    -- Largest share of the turning strength one 0.5 s window may take away
+    -- (in game 4 windows took it from 294 to the 5.6 floor; at 0.1 a drop to
+    -- half takes 3.3 s, from max_authority to the guess 14 s).
+    learn_max_fall = 0.1,
     probe_limit = 0.0036, -- same absolute sideways probe as 20% at 2000 RPM
     -- Sideslip: drift past sway_engage (m/s) is braked with the same-side
     -- pullers until it is under sway_settle, then the sway force rests.

@@ -501,7 +501,9 @@ function M:step(s, now, dt, bank)
       -- Single corners at full are not normal flight: learn nothing from them.
       self.hdg.win, self.motion.win = nil, nil
     else
-      if lost.rcs then self.hdg.win = nil else self.hdg:observe(s, u_now, now) end
+      -- The pushers' changing force turns the hull through their off-centre
+      -- thrust line: heading:observe skips those windows (it gets thr_f).
+      if lost.rcs then self.hdg.win = nil else self.hdg:observe(s, u_now, now, thr_f) end
       if lost.rcs or lost.thrust then self.motion.win = nil else self.motion:observe(s, thr_f, sw_now, now) end
     end
   end

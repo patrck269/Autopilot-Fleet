@@ -44,6 +44,10 @@ W.DEFAULTS = {
   noise = 0,            -- +- m/s added to each velocity reading
   v_side = 0,           -- starting sideways drift, m/s (+ = starboard)
   v_fwd = 0,            -- starting forward speed, m/s
+  -- Lift lost to the climb: in game lift at a given RPM and density fell to
+  -- 0.64 of its hover value climbing at 5.7 m/s and rose to 1.11 sinking at
+  -- 1 m/s, 1 / (1 + vy / 10) at every RPM from 1270 to 3000 (2026-11-28).
+  lift_inflow = 0,      -- m/s; > 0 scales lift by 1 / (1 + vy / lift_inflow)
 }
 
 local LIFT = { "lift_bow_port", "lift_bow_stbd", "lift_stern_port", "lift_stern_stbd" }
@@ -216,6 +220,9 @@ function W.new(motors, opts, gravity)
     local sp, ss = f("lift_stern_port"), f("lift_stern_stbd")
     local F = bp + bs + sp + ss
     local a_lift = k_lift * rho * F / 4 - gravity
+    if p.lift_inflow > 0 then
+      a_lift = k_lift * rho * F / 4 / math.max(0.2, 1 + w.vy / p.lift_inflow) - gravity
+    end
     local a_thr = k_thrust * rho * (f("thrust_port") + f("thrust_stbd")) / 2
     local rc = 1 / (2500 * 2500)
     -- p.at: which motor's props really sit at each RCS corner (default: the

@@ -14,9 +14,19 @@
 -- The pushers' and the RCS's real strength at these small forces has been
 -- measured in game at a quarter to four times what the speed loop learned at
 -- cruise forces, and a hold tuned for one swings or crawls with the other.
--- So each axis learns its own gain: the acceleration the hull really showed
--- over 0.5 s windows against the acceleration the props were modelled to
--- give (delayed by `delay` s), plus a slow bias, by least squares.
+-- So each axis learns its own strength (m/s^2 at full, sea-level density):
+-- the acceleration the hull really showed over 0.5 s windows against the
+-- force the props were modelled to give (delayed by `delay` s), plus a slow
+-- bias, by least squares. It starts from the saved strength, else from the
+-- speed or sway loop's, and is kept absolute: those loops' beliefs bound it
+-- (min_gain..max_gain of theirs) but do not scale it. Kept as a share of
+-- the sway loop's belief, it rose ninefold in game (2026-11-28, Y 550)
+-- when the sway loop learned the RCS's real strength (42 -> about 385) on
+-- the transit after the hold had taken its share against the first guess:
+-- at the stop the hold believed the RCS 7x stronger than it was, asked a
+-- seventh of the force it meant (0.025 m/s^2 with the hull 4.5 blocks off)
+-- and swung 3.5 blocks past the point and +-4 blocks sideways on a 60 s
+-- cycle for 86 s.
 local util = require("ap3.util")
 local rls = require("ap3.rls")
 
@@ -41,9 +51,10 @@ function M.new(cfg, saved, thrust_cap, rcs_cap)
     end
     seed = { f = seed.f * scale(saved.thrust_cap, thrust_cap), s = seed.s * scale(saved.rcs_cap, rcs_cap) }
   end
-  local self = setmetatable({ c = cfg.station, ix = 0, iz = 0, hist = {}, win = nil, gain = {}, est = {}, seed = seed }, M)
-  for _, k in ipairs(AXES) do self:forget(k) end
-  self.seed = seed
+  local self = setmetatable({ c = cfg.station, ix = 0, iz = 0, hist = {}, win = nil, abs = {}, gain = {}, est = {},
+    seed = seed or {} }, M)
+  -- gain: each strength as a share of the speed or sway loop's belief (reported only; control uses abs).
+  for _, k in ipairs(AXES) do self.gain[k] = 1 end
   return self
 end
 
@@ -52,18 +63,20 @@ end
 -- until station keeping runs again.
 function M:forget(axis)
   self.gain[axis] = 1
-  self.est[axis] = rls.new({ 1, 0 }, { 4, 0.01 }, self.c.learn_forget)
-  self.seed = nil
-  self.abs = nil
+  self.est[axis] = nil
+  self.seed[axis] = nil
+  self.abs[axis] = nil
 end
 
 -- Strengths to save: m/s^2 at full per axis at sea-level density, or nil
--- before any were used.
+-- before both were used.
 function M:saved()
-  return self.abs
+  local a = self.abs
+  if not (a.f and a.s) then return nil end
+  return { f = a.f, s = a.s }
 end
 
--- Forget the integral (a new point or a new mode). The learned gains stay.
+-- Forget the integral (a new point or a new mode). The learned strengths stay.
 function M:reset()
   self.ix, self.iz = 0, 0
   self.win = nil
@@ -74,7 +87,8 @@ local function toward(e, vmax, c)
   return util.sign(e) * math.min(vmax, c.pos_gain * m, math.sqrt(2 * c.plan_accel * m))
 end
 
--- Mean modelled acceleration per axis over [t0, t1] of the history.
+-- Mean modelled push (normalised force times density) per axis over [t0, t1]
+-- of the history.
 function M:modelled(t0, t1)
   local sum, n = { f = 0, s = 0 }, 0
   for _, h in ipairs(self.hist) do
@@ -86,12 +100,13 @@ function M:modelled(t0, t1)
   return { f = sum.f / n, s = sum.s / n }
 end
 
--- Learn each axis' gain from the last window (see the header).
--- a_prop: modelled acceleration from the props' current spin per axis.
-function M:observe(s, now, a_prop)
+-- Learn each axis' strength from the last window (see the header).
+-- force: normalised force the props' current spin makes per axis, times the
+-- air density relative to sea level.
+function M:observe(s, now, force)
   local c = self.c
   local hist = self.hist
-  hist[#hist + 1] = { t = now, f = a_prop.f, s = a_prop.s }
+  hist[#hist + 1] = { t = now, f = force.f, s = force.s }
   while #hist > 0 and hist[1].t < now - c.delay - 2 * c.learn_window do table.remove(hist, 1) end
   -- A lost pusher or RCS motor (ap3/actuators.lua group_lost): the modelled
   -- force no longer matches the props, so nothing is learned.
@@ -112,13 +127,15 @@ function M:observe(s, now, a_prop)
   local dvx, dvz = (s.vx - w.vx) / (now - w.t0), (s.vz - w.vz) / (now - w.t0)
   local y = { f = dvx * math.sin(h) - dvz * math.cos(h), s = dvx * math.cos(h) + dvz * math.sin(h) }
   for _, k in ipairs(AXES) do
-    -- Too little modelled force: the window shows only disturbances.
-    if math.abs(x[k]) >= c.learn_min_accel then
-      local est = self.est[k]
+    -- Too little modelled push (at the strength believed): the window shows
+    -- only disturbances.
+    local est = self.est[k]
+    if est and math.abs(self.abs[k] * x[k]) >= c.learn_min_accel then
       est:update({ x[k], 1 }, y[k])
-      est.t[1] = util.clamp(est.t[1], c.min_gain, c.max_gain)
+      local base = self.base[k]
+      est.t[1] = util.clamp(est.t[1], c.min_gain * base, c.max_gain * base)
       est.t[2] = util.clamp(est.t[2], -c.int_limit, c.int_limit)
-      self.gain[k] = est.t[1]
+      self.abs[k] = est.t[1]
     end
   end
 end
@@ -131,17 +148,22 @@ end
 -- (normalised) and the distance.
 function M:command(s, x, z, dt, now, A, auth, dens, f_prop, sw_prop, pend_f, pend_sw)
   local c = self.c
-  if self.seed then
-    -- Strengths from an earlier flight, against this flight's speed and sway loops.
-    for k, base in pairs({ f = A, s = auth }) do
-      self.gain[k] = util.clamp(self.seed[k] / base, c.min_gain, c.max_gain)
-      self.est[k].t[1] = self.gain[k]
+  self.base = { f = A, s = auth }
+  for _, k in ipairs(AXES) do
+    local base = self.base[k]
+    local lo, hi = c.min_gain * base, c.max_gain * base
+    if not self.abs[k] then
+      -- The strength from an earlier flight, else the speed or sway loop's.
+      self.abs[k] = util.clamp(self.seed[k] or base, lo, hi)
+      self.seed[k] = nil
+      self.est[k] = rls.new({ self.abs[k], 0 }, { 4 * self.abs[k] ^ 2, 0.01 }, c.learn_forget)
     end
-    self.seed = nil
+    self.abs[k] = util.clamp(self.abs[k], lo, hi)
+    self.est[k].t[1] = self.abs[k]
+    self.gain[k] = self.abs[k] / base
   end
-  self.abs = { f = A * self.gain.f, s = auth * self.gain.s }
   local A_f, A_s = self.abs.f * dens, self.abs.s * dens
-  self:observe(s, now, { f = A * dens * f_prop, s = auth * dens * sw_prop })
+  self:observe(s, now, { f = dens * f_prop, s = dens * sw_prop })
 
   local h = math.rad(s.hdg)
   local fx, fz = math.sin(h), -math.cos(h) -- bow

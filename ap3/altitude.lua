@@ -1,15 +1,17 @@
 -- Altitude hold with automatic hover calibration.
 --
 -- Clockwork blade propellers make thrust 0.5 * rho(y) * v_tip^2 * C_L * area,
--- and blade tip speed is proportional to RPM (inflow from climbing is tiny next
--- to tip speed). So the vertical acceleration of the hull is
---     a = k * rho(y) * rpm * |rpm| - g
--- with a single ship constant k (blade area / mass). Once k is known the hover
--- RPM at any height h is sqrt(g / (k * rho(h))), taking rho from VS's
--- atmosphere (aero.getAirDensity). k is learned in flight from 1-second
--- windows of measured acceleration against the RPM actually applied, so it
--- follows cargo and hull changes too. On the ground, while asked to climb,
--- RPM is raised step by step until the hull lifts off.
+-- and blade tip speed is proportional to RPM. So the vertical acceleration
+-- of the hull is
+--     a = k * rho(y) * rpm * |rpm| * L(vy) - g
+-- with a single ship constant k (blade area / mass) and L(vy) =
+-- 1 / (1 + loss * vy), the lift the props lose climbing into their own air
+-- (and gain sinking). Once k is known the hover RPM at any height h is
+-- sqrt(g / (k * rho(h))), taking rho from VS's atmosphere
+-- (aero.getAirDensity). k and loss are learned in flight from 1-second
+-- windows of measured acceleration against the RPM actually applied, so
+-- they follow cargo and hull changes too. On the ground, while asked to
+-- climb, RPM is raised step by step until the hull lifts off.
 local util = require("ap3.util")
 
 local M = {}
@@ -39,6 +41,7 @@ function M.new(cfg, saved, sea_rho)
     a = a,
     g = g,
     k = k,
+    k_slow = k,           -- k as last learned (or set) in a steady window slower than altitude.loss_vy
     k_min = k_min,
     k_max = k_max,
     sea_rho = sea_rho or 1,
@@ -49,6 +52,7 @@ function M.new(cfg, saved, sea_rho)
     phase = "IDLE",
     saturated = false,
     last_sample = nil,
+    loss = util.clamp(a.climb_loss, 0, a.climb_loss_max), -- share of hover lift lost per m/s of climb
   }, M)
 end
 
@@ -57,10 +61,22 @@ function M:hover_rpm(rho)
   return math.sqrt(self.g / (self.k * rho))
 end
 
--- RPM that produces vertical acceleration accel at density rho (negative RPM =
--- reverse lift, only when more than gravity is needed downward).
-function M:rpm_for(accel, rho)
-  return util.ssqrt((self.g + accel) / (self.k * rho))
+-- Share of the hover lift the props make at vertical speed vy: they climb
+-- into their own air. Without it k learned on a 5.7 m/s climb was the
+-- climb's 0.64 share of the real k; at the top the props got their lift
+-- back as the hull slowed, the brake asked for came out about a third as
+-- strong and the capture at Y 550 overshot 4.1 blocks (then sank 1.6 under
+-- while k was relearned). The share is kept within 0.5 .. 2: nothing past
+-- that has been measured.
+function M:lift_share(vy)
+  return 1 / util.clamp(1 + self.loss * (vy or 0), 0.5, 2)
+end
+
+-- RPM that produces vertical acceleration accel at density rho and vertical
+-- speed vy (negative RPM = reverse lift, only when more than gravity is
+-- needed downward).
+function M:rpm_for(accel, rho, vy)
+  return util.ssqrt((self.g + accel) / (self.k * rho * self:lift_share(vy)))
 end
 
 -- Seed k from an RPM that is holding the hull level right now. An RPM that
@@ -70,6 +86,7 @@ function M:seed_from_hover(rpm, rho)
     local k = self.g / (rho * rpm * rpm)
     if k >= self.k_min and k <= self.k_max then
       self.k = k
+      self.k_slow = k
       self.win = nil
       return true
     end
@@ -79,6 +96,7 @@ end
 
 function M:reset_calibration()
   self.k = self.g / (self.sea_rho * self.a.default_hover_rpm * self.a.default_hover_rpm)
+  self.k_slow = self.k
   self.samples = 0
   self.win = nil
   self.integ = 0
@@ -104,7 +122,7 @@ function M:observe(s, applied_rpm, now, want_up)
   local force = w.f / w.n
   local rho = w.rho / w.n
   local vy = w.vy / w.n
-  local predicted = self.k * rho * force - self.g
+  local predicted = self.k * rho * force * self:lift_share(vy) - self.g
 
   -- Held up by something (ground, dock): still while the model says it should
   -- sink harder than the altitude integral alone can ask for.
@@ -118,13 +136,31 @@ function M:observe(s, applied_rpm, now, want_up)
     if want_up then
       self.k = math.max(self.k * self.a.liftoff_step, self.k_min)
     end
+    self.k_slow = self.k
     return
   end
   if force <= 0 or math.abs(vy) > self.a.cal_max_vy then return end
-  local sample = (accel + self.g) / (rho * force)
+  -- Steady fast windows learn the climb loss against k as last learned in
+  -- a steady slow window (a hover, where the loss changes nothing). Against
+  -- the k of the same windows k would soak up the loss on a long climb, as
+  -- it did; a window that starts a climb is slow on average but already
+  -- losing lift. Replayed through this, the in-game climb gave 0.096; the
+  -- braking windows at the top (props lagging the writes) would give 0.13.
+  local a = self.a
+  local fast = math.abs(vy) >= a.loss_vy
+  local steady = math.abs(accel) <= 0.5
+  if fast and steady then
+    local got = (accel + self.g) / (self.k_slow * rho * force)
+    if util.finite(got) and got > 0 then
+      local sample = util.clamp((1 / got - 1) / vy, 0, a.climb_loss_max)
+      self.loss = self.loss + a.cal_rate * (sample - self.loss)
+    end
+  end
+  local sample = (accel + self.g) / (rho * force * self:lift_share(vy))
   if not util.finite(sample) or sample <= 0 then return end
   local ratio = util.clamp(sample / self.k, 0.67, 1.5)
-  self.k = util.clamp(self.k * ratio ^ self.a.cal_rate, self.k_min, self.k_max)
+  self.k = util.clamp(self.k * ratio ^ a.cal_rate, self.k_min, self.k_max)
+  if steady and not fast then self.k_slow = self.k end
   self.samples = self.samples + 1
   self.last_sample = sample
 end
@@ -152,7 +188,14 @@ function M:command(s, target, dt, cap)
     if err > a.hold_band then accel = a.liftoff_accel else accel = math.max(accel, -0.5 * self.g) end
   end
 
-  local rpm = self:rpm_for(accel, s.rho)
+  -- Lift share at the speed the hull will have while this RPM acts (one
+  -- write a second, about 0.4 s to reach the props): between vy and v_cmd,
+  -- not v_cmd itself, which on the ground or starting a climb is still far off.
+  local v_ff = 0
+  if not self.grounded then
+    v_ff = util.clamp(s.vy + accel * a.loss_lead, math.min(s.vy, v_cmd), math.max(s.vy, v_cmd))
+  end
+  local rpm = self:rpm_for(accel, s.rho, v_ff)
   if rpm < 0 and not reverse_ok then rpm = 0 end
   self.saturated = math.abs(rpm) > cap
   rpm = util.clamp(rpm, -cap, cap)
