@@ -40,6 +40,11 @@ W.DEFAULTS = {
   push_z = 0,
   gust = 0,             -- +- m/s^2 random push each tick, independent per axis
   turn_slide = 0,       -- m/s^2 sideways (to starboard) per unit of right-turn RCS force: a turn pair that also slides the hull
+  -- Lift lost to the climb: on 3.0 (same props) lift at a given RPM and
+  -- density fell to 0.64 of its hover value climbing at 5.7 m/s and rose to
+  -- 1.11 sinking at 1 m/s, 1 / (1 + vy / 10) at every RPM from 1270 to 3000
+  -- (2026-11-28). Reverse lift loses it sinking (along its own thrust).
+  lift_inflow = 0,      -- m/s; > 0 scales lift by 1 / (1 + vy * sign(rpm) / lift_inflow)
 }
 
 -- Diagonal RCS partners: one corner pulling alone strafes instead of turning.
@@ -218,7 +223,12 @@ function W.new(controllers, opts, gravity)
       if w.over or w.destroyed[id] then return 0 end
       return ssq(w.rpm[id])
     end
-    local a_lift = k_lift * rho * f("lift") - gravity
+    local F = f("lift")
+    local a_lift = k_lift * rho * F - gravity
+    if p.lift_inflow > 0 then
+      local dir = F < 0 and -1 or 1
+      a_lift = k_lift * rho * F / math.max(0.2, 1 + dir * w.vy / p.lift_inflow) - gravity
+    end
     local a_thr = k_thrust * rho * f("thrust")
     local rc = 1 / (2500 * 2500)
     -- p.at: which controller's props really sit at each corner (default: the

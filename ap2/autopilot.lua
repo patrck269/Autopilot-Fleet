@@ -496,7 +496,9 @@ function M:step(s, now, dt, bank)
       if lost.rcs then
         self.hdg.win = nil
       else
-        self.hdg:observe(s, u_now, now)
+        -- The rear thrust's changing force turns the hull through its
+        -- off-centre thrust line: heading:observe skips those windows.
+        self.hdg:observe(s, u_now, now, thr_f)
       end
       if lost.rcs or lost.thrust then
         self.motion.win = nil

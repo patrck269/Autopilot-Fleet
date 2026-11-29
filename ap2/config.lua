@@ -106,7 +106,7 @@ return {
     int_zone = 6,         -- integral runs inside this many blocks
     hold_band = 1.0,      -- within this many blocks (and |vy| < 0.4) the phase shows HOLD
     reverse_lift = true,  -- allow negative elevation RPM (pull down) when airborne
-    -- Hover calibration. Lift = k * airDensity(y) * rpm^2, learned in flight.
+    -- Hover calibration. Lift = k * airDensity(y) * rpm^2 / (1 + climb_loss * vy), learned in flight.
     default_hover_rpm = 430, -- first guess at sea-level density, before any learning
     min_hover_rpm = 100,  -- a calibration that says the hull hovers below this (at sea level) is not believed
     cal_window = 1.0,     -- seconds per calibration sample
@@ -114,6 +114,18 @@ return {
     cal_max_vy = 15,      -- samples taken only while |vy| is below this, m/s
     liftoff_step = 0.88,  -- grounded and asked to climb: k *= this per window (+6.6% RPM)
     liftoff_accel = 1.0,  -- climb acceleration asked for while still on the ground, m/s^2
+    -- Lift lost to the climb: the props climb into their own air. On 3.0
+    -- (same Clockwork props; 2026-11-28, Y 200-550) a corner's lift fell to
+    -- 0.64 of its hover value at 5.7 m/s up and rose to 1.11 at 1 m/s down:
+    -- hover lift / (1 + 0.1 * vy) at every RPM and density. Unmodelled, k
+    -- learned on the climb was 37 % low and the capture at Y 550 overshot 4
+    -- blocks. The loss is learned on the first steady climb of each flight.
+    -- Start from 0: a guess above the hull's real loss drives the climb on.
+    -- Reverse lift is taken to lose it sinking (not measured in game).
+    climb_loss = 0,       -- share of hover lift lost per m/s of climb at start (then learned): lift = hover lift / (1 + climb_loss * vy)
+    climb_loss_max = 0.2, -- the learned climb loss stays within 0 .. this
+    loss_vy = 2,          -- steady calibration windows faster than this (m/s) learn the climb loss, slower ones set the k it is learned against
+    loss_lead = 0.75,     -- the lift share is taken for the speed this many s ahead at the commanded acceleration (one lift write a second)
   },
 
   speed = {
@@ -129,6 +141,7 @@ return {
     int_limit = 2.0,      -- integral limit, m/s^2
     max_accel = 4,        -- largest acceleration asked for beyond drag, m/s^2
     max_brake = 5,        -- and the largest deceleration while a stop slows the hull, m/s^2
+    firm_brake = 5,       -- a stop faster than this (m/s) brakes at max_brake while still too fast; the proportional law brings the last part in
     stop_band = 0.2,      -- stopped: brake drift down to this (m/s), then the rear thrusters rest
     hover_engage = 0.8,   -- stopped: drift (m/s) that wakes the rear thrusters again
     hold_band = 0.3,      -- cruising within this of the target speed (m/s): thrust is held
@@ -171,6 +184,18 @@ return {
     -- an off-centre thrust line). Keep it under what a turn commands at
     -- max_authority (about 0.06), so a high estimate can still come down.
     learn_min_force = 0.03,
+    -- Rear thrust force change (share of full) in a 0.5 s window that stops
+    -- the turning strength being learned from it and the next one: 335 RPM
+    -- from rest (one 400 RPM write passes it), 0.1 m/s^2 of push at Y 500-600
+    -- (the hull model's 4 m/s^2 at full at sea level is about 2 there), while
+    -- one 15 RPM trim moves at most 0.02. A paced ramp near 1000 RPM moves
+    -- ~0.2 a window. (3.0 picked 0.005 the same way for its 10000 RPM
+    -- pushers: 700 RPM from rest, 0.1 m/s^2 at Y 550.)
+    learn_thrust_step = 0.05,
+    -- Largest share of the turning strength one 0.5 s window may take away
+    -- (on 3.0, 4 windows took it from 294 to its floor; at 0.1 a drop to half
+    -- takes 3.3 s, from max_authority to the guess 14 s).
+    learn_max_fall = 0.1,
     probe_limit = 0.2,    -- sideways force allowed until the bow axis is confirmed
     -- Sideslip: outside station keeping, drift past sway_engage (m/s) is braked
     -- with the same-side pullers until it is under sway_settle, then the sway

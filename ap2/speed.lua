@@ -156,6 +156,11 @@ function M:command(s, dt, cap, applied_rpm, pending, fmax)
   -- Include the impulse left while paced writes ramp the motor to zero.
   -- RPM ramps linearly, so its squared force averages one third of full.
   local horizon = math.max(c.thrust_lag, math.abs(applied_rpm or 0) / (3 * self.write_rate))
+  -- A stop's brake keeps pushing at full until the next paced write can
+  -- start winding it down: in game (3.0) the hull stopped, then backed away
+  -- 15 blocks on the brake that was still on.
+  local braking = self.target == 0 and v ~= 0 and util.sign(applied_rpm or 0) == -util.sign(v)
+  if braking then horizon = horizon + self.write_wait end
   local coming = A * (pending or 0) * horizon
   local net_accel = A * prop_f - self:drag(v)
 
@@ -195,6 +200,12 @@ function M:command(s, dt, cap, applied_rpm, pending, fmax)
     feed = 0
   end
   local accel = feed + c.vel_gain * err + self.integ
+  -- Faster than firm_brake, a stop the preview says is still too fast
+  -- brakes as hard as allowed (max_brake, clamped below): the proportional
+  -- law eased the brake from about 8 m/s and the hull crept to a stop, and
+  -- with the write interval above a 35 -> 0 stop took 15.6-17.1 s. The last
+  -- firm_brake m/s keep the proportional law, which unwinds the brake in time.
+  if braking and math.abs(v) >= c.firm_brake and err * util.sign(v) < 0 then accel = -util.sign(v) * math.huge end
   -- Ask for at most max_accel beyond drag (max_brake while a stop slows the
   -- hull): strong thrusters driven to full take many seconds to spin up and
   -- down again, and overshoot.

@@ -1202,7 +1202,7 @@ do
   sim.cmd("alt", 200)
   sim.cmd("mode", "HOVER")
   local first
-  sim.run(30, function(s2) if not first and s2.ap.station.abs then first = { f = s2.ap.station.abs.f, s = s2.ap.station.abs.s } end end)
+  sim.run(30, function(s2) if not first and s2.ap.station.abs.f then first = { f = s2.ap.station.abs.f, s = s2.ap.station.abs.s } end end)
   check(first and math.abs(first.f - 16) < 0.1 and math.abs(first.s - 4) < 0.1,
     "the first held step uses 4x the saved strengths",
     first and string.format("f %.2f s %.2f", first.f, first.s) or "never held")
@@ -1297,6 +1297,181 @@ do
   sim.run(120)
   check(sim.w.toggles == 0, "engine never overstressed", sim.w.toggles .. " switches")
   check(sim.peak_flicker() <= 60, "flicker at or under 60", "peak " .. sim.peak_flicker())
+end
+
+print("53. Climb and descent capture with lift lost to the climb")
+-- On 3.0 (same Clockwork props; in game 2026-11-28) the lift lost to a 5.7
+-- m/s climb (0.64 of its hover value, 1 / (1 + vy / 10)) went into the
+-- learned k; at the top the props got it back as the hull slowed and the
+-- capture at Y 550 overshot 4.1 blocks, then sank 1.6 under. The same climb
+-- here on this ship's hull (hover 900 RPM at sea level, 1275 at Y 550).
+do
+  local hov = 900
+  local function lift_at(y) return hov * math.sqrt(plant.rho(62) / plant.rho(y)) end
+  local sim = trip_hull({ y = 199, psi = 58, hover_rpm_sea = hov, lift_inflow = 10, lift = lift_at(199) })
+  local h = math.rad(288)
+  assert(sim.ap:command({ c = "goto", v = { x = sim.w.x + 600 * math.sin(h), z = sim.w.z - 600 * math.cos(h),
+    y = 550 } }, sim.s))
+  local top, under, climb, peaked = -math.huge, math.huge, 0, false
+  sim.run(120, function(s2, s)
+    top = math.max(top, s.y)
+    climb = math.max(climb, s.vy)
+    peaked = peaked or (top > 549 and s.vy < 0)
+    if peaked then under = math.min(under, s.y) end
+  end)
+  check(climb > 5.5, "climbs at the climb rate", string.format("%.2f m/s", climb))
+  check(top - 550 < 1, "overshoots Y 550 under 1 block (3.6-3.8 before)", string.format("%.2f", top - 550))
+  check(550 - under < 0.5, "then sinks under 0.5 block below it (1.2-1.4 before)", string.format("%.2f", 550 - under))
+  local learned, true550 = sim.ap.alt:hover_rpm(plant.rho(550)), hover_rpm_true(sim, 550)
+  check(math.abs(learned - true550) < 0.02 * true550, "the learned hover RPM at Y 550 is within 2 %",
+    string.format("%.0f, true %.0f", learned, true550))
+  check(math.abs(sim.ap.alt.loss - 0.1) < 0.02, "the climb loss is learned (0.1 here)",
+    string.format("%.3f", sim.ap.alt.loss))
+
+  -- Sinking the props gain the lift back (1.11 of hover at 1 m/s down in
+  -- game): unmodelled, the descent from 550 to 200 fell 9.5 blocks past it.
+  local sim2 = trip_hull({ y = 550, psi = 58, hover_rpm_sea = hov, lift_inflow = 10, lift = lift_at(550) })
+  sim2.cmd("alt", 200)
+  local low = math.huge
+  sim2.run(150, function(_, s) low = math.min(low, s.y) end)
+  check(200 - low < 1, "a descent to Y 200 stops within 1 block of it (9.47 before)", string.format("%.2f", 200 - low))
+
+  -- Reverse lift pushes down: sinking moves it into its own air, so it is
+  -- weaker there and climbing it is stronger; the RPM keeps the sign of g + accel.
+  local alt = sim.ap.alt
+  local rho = plant.rho(200)
+  local up, down = alt:rpm_for(4, rho, 5), alt:rpm_for(-14, rho, -5)
+  local share_up = 1 / (1 + alt.loss * 5)
+  check(up > 0 and math.abs(up - math.sqrt(14 / (alt.k * rho * share_up))) < 0.5,
+    "forward lift climbing: RPM raised for the loss", string.format("%.1f", up))
+  check(down < 0 and math.abs(down + math.sqrt(4 / (alt.k * rho * share_up))) < 0.5,
+    "reverse lift sinking: RPM raised for the same loss, still reverse", string.format("%.1f", down))
+  check(alt:rpm_for(-10, rho, 5) == 0 and alt:lift_share(-50) == 2 and alt:lift_share(50) == 0.5,
+    "no lift asked for gives 0 RPM; the share stays within 0.5 .. 2",
+    string.format("%.2f %.2f", alt:lift_share(-50), alt:lift_share(50)))
+end
+
+print("54. Turning strength survives the rear thrust's ramps through an off-centre thrust line")
+-- On the 3.0 ship (2026-11-28, Y 550) the learned turning strength fell from
+-- 294 to its floor in 1.2 s as the pushers came off full at the start of a
+-- transit: their off-centre thrust line turned the hull while the RCS
+-- answered, which the fit read as RCS force turning it the other way. Here,
+-- with the thrust line of case 5 (misalign 0.08), it fell to the 0.1 floor
+-- 5-10 s into the transit, after the rear thrust reached full: the RCS
+-- spins up too slowly (3 s to 2000 RPM) for one skipped window to cover the
+-- hull's answer, so learn_max_fall is what holds it here.
+do
+  local sim = trip_hull({ y = 600, psi = 288, misalign = 0.08,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 }, yaw_b = 2.5, rcs_cap = 2000 } })
+  local h = math.rad(288)
+  assert(sim.ap:command({ c = "goto", v = { x = sim.w.x + 3000 * math.sin(h), z = sim.w.z - 3000 * math.cos(h), y = 600 } }, sim.s))
+  local t0, low, top = sim.w.t, math.huge, 0
+  sim.run(90, function(s2)
+    low = math.min(low, s2.ap.hdg:authority())
+    if s2.w.t - t0 < 30 then
+      for _, id in ipairs({ "bow_port", "bow_stbd", "stern_port", "stern_stbd" }) do top = math.max(top, s2.w.cmd[id] or 0) end
+    end
+  end)
+  check(low > 1, "learned turning strength stays above 1 through the ramps (0.1 before)", string.format("%.2f", low))
+  check(top < 1800, "no RCS corner sent past 1800 RPM through the ramp (the 2000 cap before)", string.format("%d RPM", top))
+end
+
+print("55. A long turn in place stops at the bearing")
+-- On the 3.0 ship (2026-11-28, Y 550) a 130 deg turn in place asked for 4-6
+-- deg/s and got 1.2-3.4 with the heading integral at its limit; past the
+-- bearing it took 10 s to unwind and the hull overshot 10.8 deg. yaw_damp
+-- 0.3 here: about 4 deg/s for up to 6 asked.
+do
+  local sim = trip_hull({ y = 600, psi = 58, yaw_damp = 0.3,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 }, yaw_b = 2.5, rcs_cap = 2000 } })
+  local t0 = sim.w.t
+  sim.cmd("brg", 288)
+  local crossed, over, arrived = false, 0, nil
+  sim.run(150, function(s2, s)
+    -- Turning left: the error climbs from -130 to 0; past the bearing it is > 0.
+    local e = util.wrap180(288 - s.hdg)
+    if e > 0 then crossed = true end
+    if crossed then over = math.max(over, e) end
+    if not arrived and math.abs(e) < 2 then arrived = s2.w.t - t0 end
+  end)
+  check(over <= 1, "overshoots the bearing by at most 1 deg (2.3 before)", string.format("%.2f deg", over))
+  check(arrived ~= nil and arrived < 60, "within 2 deg of it in under 60 s",
+    arrived and string.format("%.1f s", arrived) or "never")
+end
+
+print("56. Station keeping keeps its strengths when the sway loop learns")
+-- On the 3.0 ship (2026-11-28, Y 550) the hold took its sideways strength
+-- as a share of the sway loop's first guess; the transit then taught the
+-- sway loop the RCS's real strength (10x the guess), and at the stop the
+-- hold believed the RCS 7x stronger than it was: it asked a seventh of the
+-- force it meant, swung +-4 blocks sideways on a 60 s cycle and was ARRIVED
+-- only after 86 s. The same here at Y 600 (2.0's trip air) with 2.0's
+-- hardware and the recording's ratios: real sideways strength 7.6 m/s^2 at
+-- the 2000 RPM RCS cap (10x the 0.75 guess), rear thrust 4 at 1500 RPM with
+-- the speed loop's saved A at 0.7 of it, both strengths saved, hardly any
+-- side drag; a 2 m/s sideways shove in a zero-speed cruise for the
+-- transit's slide, then a stop 3.5 blocks ahead and 2.5 to port with the
+-- hull drifting away from it at 0.26 m/s, as at the stop.
+do
+  math.randomseed(11)
+  local y = 600
+  local S = 5.92 * 2 * (CFG.controllers.bow_port.cap / 2500) ^ 2
+  local sim = plant.new({ y = y, lift = math.floor(900 * math.sqrt(plant.rho(62) / plant.rho(y))), psi = 287,
+    thrust_delay = 8, rcs_delay = 8, gust = 0.02, thrust_full = 4, rcs_accel = 5.92, side_drag = 0.02,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 }, A = 2.8, Dn = 0.01,
+      thrust_cap = CFG.controllers.thrust.cap, rcs_cap = CFG.controllers.bow_port.cap, station = { f = 4, s = S } } })
+  sim.cmd("alt", y)
+  sim.cmd("brg", 287)
+  sim.cmd("mode", "HOVER")
+  sim.run(30)
+  local h = math.rad(287)
+  local fx, fz, rx, rz = math.sin(h), -math.cos(h), math.cos(h), math.sin(h)
+  sim.cmd("spd", 0)
+  sim.cmd("mode", "CRUISE")
+  sim.w.vx, sim.w.vz = sim.w.vx + 2 * rx, sim.w.vz + 2 * rz
+  sim.run(20)
+  local auth = sim.ap.motion:sway_authority()
+  check(auth > 0.5 * S, "the shove teaches the sway loop the RCS's strength",
+    string.format("%.2f m/s^2 at full (real %.2f)", auth, S))
+  local tx, tz = sim.w.x + 3.5 * fx - 2.5 * rx, sim.w.z + 3.5 * fz - 2.5 * rz
+  sim.w.vx, sim.w.vz = 0.26 * rx, 0.26 * rz
+  assert(sim.ap:command({ c = "goto", v = { x = tx, z = tz, y = y, brg = 287 } }, sim.s))
+  local t0, side, off_until = sim.w.t, 0, 0
+  sim.run(150, function(s2)
+    local dx, dz = s2.w.x - tx, s2.w.z - tz
+    local t = s2.w.t - t0
+    if t > 20 then side = math.max(side, math.abs(dx * rx + dz * rz)) end
+    if math.sqrt(dx * dx + dz * dz) > 0.5 then off_until = t end
+  end)
+  check(side < 1, "sideways within 1 block after the first 20 s (2.62 before)", string.format("%.2f", side))
+  check(off_until < 30, "within 0.5 blocks for good after 30 s (135.5 s before)", string.format("%.1f s", off_until))
+end
+
+print("57. NAV stop: the brake does not back the hull away from the point")
+-- On the 3.0 ship (2026-11-28, Y 500) the hull entered HOLD 8 blocks short at
+-- 2.5 m/s; the stop asked for there braked harder than the transit profile,
+-- the paced pushers could not unwind it in time and the hull backed 15
+-- blocks away. Here (rear thrust 1.5x the model's default, in-game write
+-- delay, Y 600) the old brake backed it 5.7 blocks at up to 1.2 m/s.
+do
+  local sim = trip_hull({ psi = 90, thrust_full = 6,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 }, A = 6, Dn = 0.1, thrust_cap = 1500 } })
+  local tx, tz = sim.w.x + 800, sim.w.z
+  assert(sim.ap:command({ c = "goto", v = { x = tx, z = tz, y = 600, brg = 90 } }, sim.s))
+  local peak, retreat, slowest, arrived = -math.huge, 0, 0, nil
+  sim.run(300, function(s2, s)
+    local ph = s2.ap.nav.phase
+    if ph == "HOLD" or ph == "ARRIVED" then
+      peak = math.max(peak, s2.w.x)
+      retreat = math.max(retreat, peak - s2.w.x)
+      slowest = math.min(slowest, s.v_fwd)
+      if ph == "ARRIVED" then arrived = arrived or s2.w.t end
+    end
+  end)
+  check(retreat < 2, "backs away from the point under 2 blocks (5.7 before)", string.format("%.2f", retreat))
+  check(slowest > -0.5, "never reverses faster than 0.5 m/s (1.2 before)", string.format("%.2f m/s", slowest))
+  check(arrived ~= nil and flat(sim, tx, tz) < 0.5, "ARRIVED on the point",
+    string.format("%s, off %.2f", tostring(arrived), flat(sim, tx, tz)))
 end
 
 print(failures == 0 and "ALL FLIGHT CHECKS PASSED" or (failures .. " FLIGHT CHECK(S) FAILED"))
