@@ -330,8 +330,13 @@ function M:draw(d, ctx)
   c:flush(d.mon)
 end
 
-function M:draw_all(ctx)
-  for _, d in ipairs(self.displays) do self:draw(d, ctx) end
+-- full: write every row, not only the changed ones. Each write makes the
+-- game send the whole screen to nearby players again (see command.lua).
+function M:draw_all(ctx, full)
+  for _, d in ipairs(self.displays) do
+    if full then d.canvas:invalidate() end
+    self:draw(d, ctx)
+  end
 end
 
 return M

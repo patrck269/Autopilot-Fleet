@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- MFDs are written in full every 5 s (`monitor_refresh`). After a server restart or a rejoin, the client holds the ship's chunks back until it knows the ship and drops monitor contents that arrive in that time; a page that never changed (BOMB, NAV with no waypoints, DOCK) stayed blank until something on it changed. It now appears within 5 s.
 - A failed control step no longer stops the program. Lost telemetry or a Lua error in the autopilot shows "SHIP TELEMETRY: …" or "CONTROL ERROR: …", drops NAV to HOVER and holds safely (lift at the hover RPM, pushers and RCS at 0 in a flying mode); the step is tried again every period, and after 5 s of continuous failure (`fault_reboot`) the computer reboots with the reason in `/ap3_crash.log` (`crash_file`). Bomb bay, status, host inbox, recorder, command, peripheral and save errors are shown as alerts while the rest runs on. The flight loop and the command center restart after 1 s if they stop anyway (new `ap3/guard.lua`).
 - The ship starts and flies with whatever motors are present: a missing motor is an alert ("MISSING <label>"), not a start-up error, and a wrong peripheral type is a warning. A motor lost in flight is modelled at its last RPM and shows "LOST <label> AT <rpm> RPM"; one that comes back is read again on its own. The boot hover seed needs all four lift motors.
 - A failed motor write keeps the last RPM the motor had, so the retry still slews (it jumped straight to the target before). In KILL a motor whose write fails is retried every 0.5 s and no longer holds back the others.

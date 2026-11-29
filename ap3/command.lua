@@ -160,6 +160,7 @@ function M.run(cfg, opts)
 
   local redraw = os.startTimer(0.2)
   local term_at = 0
+  local refresh_at = 0
   while true do
     local ev = { os.pullEvent() }
     ctx.now = os.clock()
@@ -173,7 +174,9 @@ function M.run(cfg, opts)
       ctx.reply = (msg.ok and "" or "REJECTED: ") .. tostring(msg.text)
     elseif ev[1] == "timer" and ev[2] == redraw then
       redraw = os.startTimer(0.2)
-      display(mgr.draw_all, mgr, ctx)
+      local full = ctx.now >= refresh_at
+      if full then refresh_at = ctx.now + cfg.monitor_refresh end
+      display(mgr.draw_all, mgr, ctx, full)
       if ctx.now - term_at >= 0.5 then
         term_at = ctx.now
         draw_terminal()
