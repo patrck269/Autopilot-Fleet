@@ -1475,6 +1475,26 @@ do
     string.format("%s, off %.2f", tostring(arrived), flat(sim, tx, tz)))
 end
 
+print("58. A strong rear thrust confirms the bow axis in a cruise")
+-- Original-Ship (2026-11-30) has learned about 29 m/s^2 at full rear thrust
+-- and never confirmed its bow: a window had to push at a tenth of full
+-- thrust (3 m/s^2) and a 0 -> 20 m/s cruise asked for at most 8 %.
+do
+  local sim = plant.new({ ship = "rsc", y = 192, lift = 900, psi = 261, thrust_full = 30,
+    saved = { k = 10 / (plant.rho(62) * 900 * 900), A = 29.4, Dn = 0, thrust_cap = 1500 } })
+  sim.cmd("alt", 192)
+  sim.cmd("brg", 261)
+  sim.cmd("mode", "HOVER")
+  sim.run(20)
+  sim.cmd("spd", 20)
+  sim.cmd("mode", "CRUISE")
+  local t0, confirmed = sim.w.t, nil
+  sim.run(30, function(sm)
+    if not confirmed and sm.ap.motion.frame_ok then confirmed = sm.w.t - t0 end
+  end)
+  check(confirmed ~= nil and confirmed <= 15, "bow axis confirmed within 15 s of 'cruise'", tostring(confirmed))
+end
+
 -- No sim found a dead actuator, except the cases that break one on purpose.
 do
   local false_alarms = plant.false_damage()

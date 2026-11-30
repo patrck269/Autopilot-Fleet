@@ -521,6 +521,13 @@ function M:tilted()
   return self:alloc_on() and (math.abs(self.att.pitch) > 2 or math.abs(self.att.roll) > 2)
 end
 
+-- Share of full rear thrust (sea level) a 0.5 s window needs to vote on the
+-- bow axis: the preset's frame.vote_force, or less on a hull strong enough
+-- that frame.vote_accel is less.
+function M:vote_force()
+  return math.min(self.cfg.frame.vote_force, self.cfg.frame.vote_accel / self.spd.A)
+end
+
 -- Level-frame fore/aft force and sideways force (normalised as the speed
 -- and sideways loops count them) that collective lift RPM L, rear thrust
 -- RPM T and sway force sw make on the hull at its present attitude.
@@ -874,7 +881,7 @@ function M:step(s, now, dt, bank)
       -- thrust: the turning strength would be learned from that too.
       local lone = realloc and (self.damage.weak or self.pusher_out)
       if lost.rcs or lone then self.hdg.win = nil else self.hdg:observe(s, u_now, now, thr_f) end
-      if lost.rcs or lost.thrust then self.motion.win = nil else self.motion:observe(s, thr_f, sw_now, now) end
+      if lost.rcs or lost.thrust then self.motion.win = nil else self.motion:observe(s, thr_f, sw_now, now, self:vote_force()) end
     end
   end
   -- Damage: actuators that make no force, hits, mass changes (ap/damage.lua).

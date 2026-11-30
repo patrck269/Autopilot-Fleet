@@ -38,7 +38,9 @@ function M.new(cfg, tel, sea_rho)
 end
 
 -- Feed one control step. thrust, sway: normalised forces really applied.
-function M:observe(s, thrust, sway, now)
+-- vote: share of full thrust (sea level) a window needs to vote on the bow
+-- axis (ap/autopilot.lua vote_force).
+function M:observe(s, thrust, sway, now, vote)
   local w = self.win
   if w == nil then
     self.win = { t0 = now, vx = s.vx, vy = s.vy, vz = s.vz, f = 0, sw = 0, v1 = 0, v2 = 0, n = 0 }
@@ -54,12 +56,12 @@ function M:observe(s, thrust, sway, now)
   -- Too little force to learn from: sideways motion_min_sway (preset),
   -- fore/aft half the bow-vote force.
   local c = self.cfg.frame
-  if math.abs(mf) < c.vote_force / 2 and math.abs(msw) < self.cfg.motion_min_sway then return end
+  if math.abs(mf) < vote / 2 and math.abs(msw) < self.cfg.motion_min_sway then return end
   local aw = { x = (s.vx - w.vx) / span, y = (s.vy - w.vy) / span, z = (s.vz - w.vz) / span }
   local a1, a2 = self.tel.plane(util.rotate_inv(s.q, aw))
   self.fit[1]:update({ mf, msw, -w.v1 / w.n }, a1)
   self.fit[2]:update({ mf, msw, -w.v2 / w.n }, a2)
-  if math.abs(mf) >= c.vote_force then
+  if math.abs(mf) >= vote then
     self.n_thrust = self.n_thrust + 1
     -- Thrust pushes toward the bow.
     self:vote("thrust", self.fit[1].t[1], self.fit[2].t[1], self.n_thrust, c.bow_min_accel)

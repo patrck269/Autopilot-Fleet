@@ -31,6 +31,12 @@ return {
     bow_min_accel = 0.05, -- m/s^2 at full thrust: smaller responses are not trusted
     bow_snap_deg = 25,    -- the learned direction must be this close to a grid axis
     bow_streak = 4,       -- and give the same axis this many windows running
+    -- A window also votes on the bow axis when its rear thrust should push
+    -- this hard at the believed strength (m/s^2), even under the preset's
+    -- frame.vote_force: that share of full thrust was 3 m/s^2 on a
+    -- 30 m/s^2 rsc6 hull, which a cruise never asked for, so its bow never
+    -- confirmed.
+    vote_accel = 0.4,
   },
 
   loop_period = 0.1,    -- control loop period, seconds
