@@ -6,7 +6,8 @@ local bombs = require("ap.bombs")
 local bombbay = require("ap.bombbay")
 local CFG = dofile("tests/cfg.lua")("bomber")
 local cfg = CFG.bombs
-local IDX = bombs.index(CFG.bays)
+-- Bay MAIN alone (the test bomber also has a nuclear bay, tests/test_weapons.lua).
+local IDX = bombs.index({ CFG.bays[1] })
 
 local function R(id) return "redstone_relay_" .. id end
 local function names(ids)

@@ -3,11 +3,14 @@
 -- relays come in as a table relay name -> wrapped relay (nil when missing).
 --
 -- A ship has any number of bays. A bay has a list of door relays (or none:
--- always ready) and a list of slots, one bomb each. A slot has one or more
--- trigger relays and a position: x blocks toward starboard, y blocks toward
--- the stern, from one fixed point of the hull shared by all bays. A slot's
--- key is its first relay's name. Every relay of a slot (or of a bay's doors)
--- is switched in the same call.
+-- always ready), a list of slots, one bomb each, and optionally an origin
+-- (the shipyard block of its x = 0, y = 0 slot, for precision drops). A
+-- slot has one or more trigger relays, a position (x blocks toward
+-- starboard, y blocks toward the stern, from one fixed point of the hull
+-- shared by all bays) and a kind: "bomb" (default) or "nuke". Conventional
+-- drops and salvos only ever use bomb slots. A slot's key is its first
+-- relay's name. Every relay of a slot (or of a bay's doors) is switched in
+-- the same call.
 local M = {}
 local SIDES = { "top", "bottom", "left", "right", "front", "back" }
 local DEFAULTS = {
@@ -41,10 +44,12 @@ local function finite(v)
 end
 
 -- Index of the profile's bays (raises with the exact message on a bad
--- profile): { bays = { { name, doors = { { relay, open_signal } }, slots = { n } } },
--- slots = { { key, relays, bay, n, x, y } } in listing order, by_key,
--- centre = { x, y } (mean slot position) }.
-function M.index(bays)
+-- profile): { bays = { { name, origin, doors = { { relay, open_signal } }, slots = { n } } },
+-- slots = { { key, relays, bay, n, x, y, kind } } in listing order, by_key,
+-- centre = { x, y } (mean bomb slot position: nukes do not count) }.
+-- extra: { flares = { relay names }, pods = { { name, relay, yaw, pitch } } }
+-- or nil; their relays count toward "listed once in the whole ship".
+function M.index(bays, extra)
   local idx = { bays = {}, slots = {}, by_key = {}, centre = { x = 0, y = 0 } }
   local seen = {}
   local function claim(relay)
@@ -54,6 +59,13 @@ function M.index(bays)
   for bi, bay in ipairs(bays or {}) do
     local name = tostring(bay.name or ("BAY" .. bi))
     local entry = { name = name, doors = {}, slots = {} }
+    local o = bay.origin
+    if o ~= nil then
+      if type(o) ~= "table" or not finite(o.x) or not finite(o.y) or not finite(o.z) then
+        error("bomb bay " .. name .. ": origin needs x, y and z", 0)
+      end
+      entry.origin = { x = o.x, y = o.y, z = o.z }
+    end
     for di, d in ipairs(bay.doors or {}) do
       if type(d) ~= "table" or type(d.relay) ~= "string" or type(d.open_signal) ~= "boolean" then
         error("bomb bay " .. name .. ": door " .. di .. " needs relay and open_signal", 0)
@@ -65,24 +77,41 @@ function M.index(bays)
       if type(s) ~= "table" or type(s.relays) ~= "table" or #s.relays == 0 or not finite(s.x) or not finite(s.y) then
         error("bomb bay " .. name .. ": slot " .. si .. " needs relays, x and y", 0)
       end
+      if s.kind ~= nil and s.kind ~= "bomb" and s.kind ~= "nuke" then
+        error("bomb bay " .. name .. ": slot " .. si .. " kind must be bomb or nuke", 0)
+      end
       local relays = {}
       for _, r in ipairs(s.relays) do
         if type(r) ~= "string" then error("bomb bay " .. name .. ": slot " .. si .. " needs relays, x and y", 0) end
         claim(r)
         relays[#relays + 1] = r
       end
-      local slot = { key = relays[1], relays = relays, bay = bi, n = #idx.slots + 1, x = s.x, y = s.y, kind = s.kind }
+      local slot = { key = relays[1], relays = relays, bay = bi, n = #idx.slots + 1, x = s.x, y = s.y,
+        kind = s.kind or "bomb" }
       idx.slots[#idx.slots + 1] = slot
       idx.by_key[slot.key] = slot
       entry.slots[#entry.slots + 1] = slot.n
     end
     idx.bays[bi] = entry
   end
-  if #idx.slots > 0 then
-    local sx, sy = 0, 0
-    for _, s in ipairs(idx.slots) do sx, sy = sx + s.x, sy + s.y end
-    idx.centre = { x = sx / #idx.slots, y = sy / #idx.slots }
+  if extra then
+    for i, r in ipairs(extra.flares or {}) do
+      if type(r) ~= "string" then error("flare relay " .. i .. " must be a relay name", 0) end
+      claim(r)
+    end
+    for i, p in ipairs(extra.pods or {}) do
+      if type(p) ~= "table" or type(p.name) ~= "string" or type(p.relay) ~= "string"
+        or not finite(p.yaw) or not finite(p.pitch) then
+        error("rocket pod " .. i .. " needs name, relay, yaw and pitch", 0)
+      end
+      claim(p.relay)
+    end
   end
+  local sx, sy, n = 0, 0, 0
+  for _, s in ipairs(idx.slots) do
+    if s.kind == "bomb" then sx, sy, n = sx + s.x, sy + s.y, n + 1 end
+  end
+  if n > 0 then idx.centre = { x = sx / n, y = sy / n } end
   return idx
 end
 
@@ -124,16 +153,26 @@ function M.doors_present(idx, i, relays)
   return true
 end
 
--- Keys of unused slots whose relays are all present, in listing order,
--- optionally only of the bays in only (set of bay numbers).
-function M.available(b, idx, relays, only)
+-- Keys of unused slots of kind (default "bomb") whose relays are all
+-- present, in listing order, optionally only of the bays in only (set of
+-- bay numbers).
+function M.available(b, idx, relays, only, kind)
+  kind = kind or "bomb"
   local keys = {}
   for _, s in ipairs(idx.slots) do
-    if (only == nil or only[s.bay]) and not b.used[s.key] and M.slot_present(s, relays) then
+    if s.kind == kind and (only == nil or only[s.bay]) and not b.used[s.key] and M.slot_present(s, relays) then
       keys[#keys + 1] = s.key
     end
   end
   return keys
+end
+
+-- Does bay i hold any slot of kind?
+function M.bay_has(idx, i, kind)
+  for _, n in ipairs(idx.bays[i].slots) do
+    if idx.slots[n].kind == kind then return true end
+  end
+  return false
 end
 
 local function distance_squared(idx, a, b)
@@ -253,17 +292,21 @@ function M.bay_reason(b, idx, i, now, relays, cfg)
 end
 
 -- Why a drop cannot start now, or nil and the set of ready bays. bay: a
--- bay number (only that bay), or nil (every ready bay).
-function M.check(b, now, altitude, idx, relays, cfg, bay)
+-- bay number (only that bay), or nil (every ready bay). kind: the slots
+-- the drop is for ("bomb", the default, or "nuke"): bays without any are
+-- left out.
+function M.check(b, now, altitude, idx, relays, cfg, bay, kind)
+  kind = kind or "bomb"
   if b.pulse ~= nil then
     return "drop in progress"
   end
   if #idx.bays == 0 then
     return "no bomb bay on this ship"
   end
-  local ready, first_reason = {}, nil
+  local ready, first_reason, any = {}, nil, false
   for i in ipairs(idx.bays) do
-    if bay == nil or bay == i then
+    if (bay == nil or bay == i) and M.bay_has(idx, i, kind) then
+      any = true
       local why = M.bay_reason(b, idx, i, now, relays, cfg)
       if why then
         first_reason = first_reason or why
@@ -271,6 +314,10 @@ function M.check(b, now, altitude, idx, relays, cfg, bay)
         ready[i] = true
       end
     end
+  end
+  if not any then
+    local what = kind == "nuke" and "nukes" or "bombs"
+    return bay and ("bay " .. idx.bays[bay].name .. " has no " .. what) or ("no " .. what .. " on this ship")
   end
   if next(ready) == nil then return first_reason or "no bomb bay ready" end
   if type(altitude) ~= "number" then
@@ -297,6 +344,13 @@ function M.drop(b, now, altitude, idx, relays, cfg, bay, before_fire)
   if reason ~= nil then return nil, reason end
   local keys, select_reason = M.select(idx, M.available(b, idx, relays, ready), b.size)
   if keys == nil then return nil, select_reason end
+  return M.release(b, now, idx, relays, cfg, keys, before_fire)
+end
+
+-- Fire the given slots (already checked) at once: mark them used, start
+-- their trigger pulse, cancel the pending door close of their bays.
+-- before_fire(keys) runs before any trigger turns on. Returns keys.
+function M.release(b, now, idx, relays, cfg, keys, before_fire)
   local bays = {}
   for _, k in ipairs(keys) do
     b.used[k] = true

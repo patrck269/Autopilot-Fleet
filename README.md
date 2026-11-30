@@ -255,6 +255,11 @@ The sideways brake never gives up. If a drift grows while it brakes, the bow axi
 | `salvo 1` (`3`, `5`, `10`, `all`) | BOMB: 1 3 5 10 ALL | Bombs per drop |
 | `drop [bay]` | BOMB: DROP | Drop one salvo from the named bay, or from every ready bay |
 | `reload [bay]` | BOMB: RELOAD then CONF RELOAD | Mark the bombs of the named bay (or of every bay) loaded again |
+| `nuke [bay]`, then `nuke confirm` | BOMB: NUKE then CONF NUKE | Nuclear release from a `kind = "nuke"` slot, Y ≥ 250, with flares (see Nuclear slots and flares) |
+| `flare [s]` | — | Fire the flare relays for s seconds (default 2, at most 10) |
+| `target X Z [Y]` / `target clear` | — | The weapons target block (shown on BOMB and NAV; not saved) |
+| `ccrp [nuke] [bay]`, `ccrp arm`, `ccrp confirm`, `ccrp off` | BOMB: CCRP / CCRP OFF, ARM (CONF ARM for a nuke) | Precision drop of one bomb exactly over the target (see Precision drop) |
+| `rockets X Z Y [radius] [count]`, `rockets arm`, `rockets off`, `rocket trim <f>` | BOMB: RKT ARM, RKT OFF | Rocket attack from the hover (see Rocket pods) |
 | `damage` / `damage clear` | — | List the actuators found dead; forget them (see Damage tolerance) |
 | `goto X Z [Y] [BRG]` / `goto <name>` | — | NAV to a world point (see Navigation). It cruises at Y 500 or higher and descends to Y over the point; without Y it stays at the cruise altitude. With BRG the ship turns to it there. Y is clamped to −64…2000; a leg more than 20000 blocks (`nav.max_range`) from the ship or the previous leg is refused as a typo |
 | `wp save <name>` / `wp del <name>` / `wp list` | — | Named waypoints: the current position, altitude and heading (up to 30, saved in `/ap_nav.dat`) |
@@ -307,7 +312,7 @@ From the server host, commands can be dropped into the flight computer's folder 
 
 ## Bomb bays
 
-A ship has any number of bomb bays, or none (`bays = {}`: no BOMB page, no bomb line on the command center, and bay commands answer "no bomb bay on this ship"). Each bay is listed in the profile:
+A ship has any number of bomb bays, or none (`bays = {}`: no BOMB page unless it has rocket pods, no bomb line on the command center, and bay commands answer "no bomb bay on this ship"). Each bay is listed in the profile:
 
 ```lua
 bays = { {
@@ -342,6 +347,20 @@ A salvo fires at once. The bombs are picked as far apart as the bays allow (larg
 ### Bomber-Proto's bay
 
 Bay `MAIN` holds 46 bombs in two columns (`x` 0 = port, 1 = starboard) of 23 rows (`y` 1 at the bow end to 23 at the stern), behind one door relay (`redstone_relay_59`, powered = closed). The port column runs 14 to 34 from the bow, then 13, then 35; the starboard column runs 58 down to 36 from the bow. So the numbering starts at 14 in the port-bow corner and runs counterclockwise, with 13 between 34 and 35.
+
+### Nuclear slots and flares
+
+A slot with `kind = "nuke"` (default `"bomb"`) is never used by `drop` or a salvo; the BOMB page draws it orange and shows `NUKES <n>` for its bay. `nuke [bay]` picks the first unused nuclear slot (of the named bay, or any), checks it as for a drop plus Y ≥ 250 (`bombs.nuke_min_altitude`; else `nuke needs Y >= 250`) and answers `NUKE <key> READY: type 'nuke confirm' within 10 s` (`nuke_confirm`). Confirmed in time, the flares fire, 2 s later (`nuke_flare_before`) the checks are made again and the slot's relays pulse together (or the event log shows `NUKE ABORTED: <reason>` and nothing is released), and the flares go on for 1 s more (`nuke_flare_after`). One nuke per command; a late confirm answers `no nuke waiting for confirmation`. On the BOMB page NUKE (shown for a bay with nuclear slots) needs a second press within 3 s, CONF NUKE, which sends both commands.
+
+Flare relays are listed in the profile, `flares = { "redstone_relay_60", ... }` (`{}` = none). While flares fire, every game tick the next relay is switched on (all six sides) and the one before off; a single relay alternates on and off. The flight computer runs them in their own task. `flare [s]` answers `no flare relays on this ship` without any.
+
+### Precision drop (CCRP)
+
+A bay with `origin = { x, y, z }` (the shipyard block of its `x = 0, y = 0` slot: the Targeted Block F3 shows when looking at that bomb) can drop one bomb exactly over a block. `target X Z [Y]` sets the block; `ccrp [nuke] [bay]` (in HOVER or at a NAV stop) picks the slot a salvo of 1 would drop from that bay (the first bay with an origin; with `nuke` its first unused nuclear slot) and holds the ship by translation alone (the docking hold), the point moved every step so that the slot hangs over the block centre: slot position = origin + `x` along the hull's starboard axis − `y` along its bow axis + 0.5, through CC:VS `transformPositionToWorld`. The state is POSITIONING, READY (slot within 0.3 blocks of the block centre, ground speed ≤ 0.2 m/s, pitch and roll within 2°: `ccrp.tolerance`, `ccrp.max_speed`) or RELEASED. `ccrp arm` opens the bay doors (a nuke also needs `ccrp confirm` within 10 s) and shows `CCRP ARMED: AUTO RELEASE`; once READY has held for 0.5 s (`ccrp.settle`) and the bay is ready, the slot is released (a nuke through the flare sequence, aborted if it is no longer READY), the event log shows `CCRP RELEASED <key> <dx> <dz>` (the slot's miss in blocks) and the hold goes on. No lead is applied: the bomb leaves at standstill. `ccrp off`, a mode change or `target clear` ends it. A bay without an origin answers `bay <name> has no origin: precision drop unavailable`.
+
+### Rocket pods
+
+Ships with four lift corners and `features.attitude` can fire fixed rocket pods, `pods = { { name = "L", relay = "redstone_relay_70", yaw = 0, pitch = 0 }, ... }` (`yaw` degrees to starboard of the bow, `pitch` degrees above the deck; `{}` = none). `rockets X Z Y [radius] [count]` (HOVER; defaults 8 blocks, 12 rounds) solves the launch elevation from where the ship hovers with Warium's Fire Spear flight law (6 blocks/tick, ×0.99 drag, −0.05 gravity, ×1.01 boost, 70 ticks: `rockets.*`), picks the group of pods (equal yaw and pitch) needing the least tilt, turns to the bearing and holds the tilt (pitch for pods within 45° of the bow or stern, roll otherwise), and answers `range <R> blocks, <dh> high: elevation <e> deg, flight <t> s` (or `out of range: ...` with the distance to close, or `solution needs <n> deg of tilt (limit 60)`). The state is AIMING, then READY when heading and tilt are within 0.5° (`aim_tol`). `rockets arm` fires the rounds at points spread over the radius (a sunflower pattern), each once the hull is on its aim, the group's pods in turn, each pod at most once per 0.3 s (`cooldown`), its relay on for 0.1 s (`pulse`); after the last round (DONE) the hull levels. `rockets off` stops and levels. `rocket trim <f>` (0.5–2) scales the range aimed for, for the session, after watching where a salvo lands (`tuning.rockets.range_trim` for good). Other ships answer `needs independent lift engines`.
 
 ## Damage tolerance
 
@@ -468,6 +487,7 @@ lua tests/test_actuators_motor.lua
 lua tests/test_actuators_rsc.lua
 lua tests/test_damage.lua
 lua tests/test_bombs.lua
+lua tests/test_weapons.lua
 lua tests/test_migrate.lua
 lua tests/test_install.lua
 lua tests/test_mfd.lua
@@ -504,6 +524,8 @@ Both flight suites end with a false-alarm check: no hull in any case may have an
 
 `tests/test_bombs.lua` checks Bomber-Proto's bay layout, salvo selection, the interlocks, the trigger pulse and door timing, the bay wrapper (save before fire, bad save files, a missing door relay, salvo sizes), two bays (one with doors, one without) drawn from together and drawn on the BOMB page, a bay with two door relays of opposite signals and a slot with two relays, missing relays, and the profile errors. `tests/test_migrate.lua` checks the save migration against a fake `fs`. `tests/test_install.lua` checks that the installer's file list is exactly `ap/` plus `startup.lua`, holds every module `startup.lua` or the wizard can load, and no ship profile. `tests/test_mfd.lua` checks that every display keeps three different formats and every page is on screen at most once, whatever is pressed or loaded. `tests/test_nav.lua` checks the command parser, waypoint-name rules, loading a saved waypoint file with bad entries, the Y clamp on legs, and which phase a leg starts in. `tests/test_rcscheck.lua` checks mixed slide/bearing inference across all corner permutations, refuses ambiguous or conflicting observations, and checks heading wraparound. `tests/test_telemetry.lua` checks stationary readings despite an accumulating physics velocity, signed and diagonal displacement, irregular sample times, bow changes and clock resets. `tests/test_store.lua` checks atomic saves and the `.tmp` fallback; `tests/test_guard.lua` the error wrapper, the 5 s failure timer and the restart loop with its crash log.
 
+`tests/test_weapons.lua` flies the test bomber (with a bay origin, a nuclear bay `SPECIAL`, a flare relay and two pods added to its profile) with forces tilting with the hull and fake relays: W1 a precision drop at headings 0 and 90 (one slot released, within 0.3 blocks of the block centre at ≤ 0.2 m/s, its fall ending within 0.5 blocks), W2 the nuclear release (refused below Y 250, nothing 11 s after an unconfirmed `nuke`, the flare relay changing every tick for 3 s, both relays of the slot pulsing together 2.0 s after the confirm, never in a salvo), W3 a six-round rocket attack from Y 300 on a point 250 blocks off (alternating pods, every path landing within 13 blocks, the hull within 3 blocks of its point, level again after), a far target refused, and W4 `flare 1`.
+
 `tests/test_fleet.py` (unittest, temporary folders, a fake RCON server) checks the `computers` line parser, `server.properties`, the `computercraft dump` parser, the safe-state rules, RCON authentication, archive + install + byte compare, a deploy refused for a dirty tree or a flying ship, and `adopt`.
 
 `tests/cc/run.py` boots the real `startup.lua` in [CraftOS-PC](https://www.craftos-pc.cc) as computer 5 with fake peripherals and monitors. Without `--ship` it runs every scenario of both families, motor first:
@@ -515,6 +537,7 @@ Both flight suites end with a false-alarm check: no hull in any case may have an
 | motor | `velocity` | The world position held still while the velocity API increases, then moving forward, reversing and stopping: PFD/AP/HSI follow the world movement |
 | motor | `nav` | A waypoint saved, `goto` 40 blocks east to bearing 90 (up to Y 500 and back down) until NAV shows ARRIVED, the recorder, then a DOCK move of 5 blocks to starboard |
 | motor | `fault` | A lift motor missing at boot, telemetry failing in a 15 m/s cruise, a monitor that raises, every monitor detached |
+| motor | `weapons` | BOMB shows NUKE only on the bay with nuclear slots and needs CONF NUKE (nothing fired on the ground); `target`, `ccrp`, `rockets`, `rockets arm` and `flare 1` answer, and the flare relay toggles every tick for 1 s |
 | motor | `setup` | The wizard on ten unlabelled motors with scripted answers writes a draft `/ap_ship.lua` that loads; the ship boots to the PFD and SYS shows the draft warning |
 | rsc | `both` | MFD buttons, terminal and keypad commands, the altitude held within its band, and every controller's flicker score kept under Create's 128 |
 | rsc | `missing` | The wired modem and the elevation controller held back (start-up failure on the monitors), then attached |

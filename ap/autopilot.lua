@@ -91,6 +91,8 @@ function M.new(cfg, saved, sea_rho, tel, opts)
     events = {},
     lost = { lift = false, thrust = false, rcs = false }, -- motor groups with a motor gone (set each step)
     lift_now = 0,      -- collective lift RPM on the motors at the last step
+    target = nil,      -- weapons target { x, z, y } (block; ap/weapons.lua), not saved
+    aim_deadzone = nil, -- set while a rocket attack aims: the heading is held this finely
   }, M)
   for id, c in pairs(cfg.actuators) do self.caps[id] = c.cap end
   self.damage = damage.new(cfg, self.lay, function(text) self:log(text) end)
@@ -971,6 +973,7 @@ function M:step(s, now, dt, bank)
   end
   local holding = self.mode == "HOVER" or (self.mode == "NAV" and self.nav.phase ~= "TRANSIT")
   local deadzone = holding and cfg.heading.hover_deadzone or cfg.heading.cruise_deadzone
+  if self.aim_deadzone then deadzone = math.min(deadzone, self.aim_deadzone) end
   -- Until the frame is confirmed (or learned), a wrong axis would make the
   -- sideways brake push the wrong way: keep it gentle.
   local sway = {

@@ -1,22 +1,20 @@
 -- Flight computer program: checks peripherals, then runs the control loop,
--- the actuator writer, gauge polling (ships with gauges), the bomb bay, the
--- command link and, on a flight-only computer, the terminal.
+-- the actuator writer, gauge polling (ships with gauges), the weapons (bomb
+-- bays, precision drops, rockets; flares in their own task), the command
+-- link and, on a flight-only computer, the terminal.
 local util = require("ap.util")
 local checks = require("ap.checks")
 local telemetry = require("ap.telemetry")
 local bankmod = require("ap.bank")
 local layout = require("ap.layout")
 local autopilot = require("ap.autopilot")
-local bombbay = require("ap.bombbay")
+local weapons = require("ap.weapons")
 local store = require("ap.store")
 local cmdline = require("ap.cmdline")
 local recorder = require("ap.recorder")
 local guard = require("ap.guard")
 
 local M = {}
-
--- Commands handled by the bomb bay instead of the autopilot.
-local BAY = { doors = true, drop = true, salvo = true, reload = true }
 
 -- Flight recorder commands.
 local REC = { rec_on = true, rec_off = true }
@@ -75,15 +73,14 @@ function M.run(cfg, opts)
   end
   local bank = bankmod.new(cfg, devices, os.clock)
   bank:seed()
-  -- Ships with a bomb bay: its relays, with every trigger off and the doors shut.
-  local bay = #cfg.bays > 0 and bombbay.new(cfg, P, store) or nil
-  if bay then
-    bay:scan()
-    bay:safe()
-  end
   local tel = telemetry.new(cfg, { ship = ship, aero = aero, clock = os.clock })
   local ap = autopilot.new(cfg, saved, tel.rho_at(62), tel,
     { rcs_off = fs.exists(cfg.rcs_off_file), nav = store.load(cfg.nav_file) })
+  -- Weapons: their relays, with every trigger, flare and pod off and the
+  -- bay doors shut.
+  local arms = weapons.new(cfg, P, store, ap, tel)
+  arms:scan()
+  arms:safe()
   local rec = recorder.new(cfg)
   local ship_id = ship.getId and ship.getId() or nil
   local others = {} -- other flight computers heard on this ship: id -> time
@@ -116,6 +113,8 @@ function M.run(cfg, opts)
     local alerts = ap:alerts(s, now)
     for _, f in pairs(faults) do alerts[#alerts + 1] = f end
     for _, a in ipairs(bank:alerts(now)) do alerts[#alerts + 1] = a end
+    for _, a in ipairs(arms:alerts()) do alerts[#alerts + 1] = a end
+    local w = arms:status(now, s)
     if rec.full then alerts[#alerts + 1] = "RECORDER FULL: " .. cfg.rec_file end
     if rec.h then alerts[#alerts + 1] = "RECORDING" end
     local names = ap.nav:names()
@@ -158,7 +157,7 @@ function M.run(cfg, opts)
       level = ap.level and { scale = ap.level.scale } or nil,
       att = { pitch = ap.att.pitch, roll = ap.att.roll, tgt_pitch = ap.tgt.pitch, tgt_roll = ap.tgt.roll,
         auto_roll = ap.auto_roll, on = ap:alloc_on() },
-      bays = bay and bay:status(now, s.y) or nil,
+      bays = w.bays, ccrp = w.ccrp, rockets = w.rockets, target = w.target, flares = w.flares,
       ship_name = cfg.ship,
       draft = cfg.draft,
       nav = {
@@ -185,12 +184,8 @@ function M.run(cfg, opts)
     -- Over rednet only commands addressed to this ship are taken.
     if type(from) == "number" and not (ship_id ~= nil and msg.ship == ship_id) then return end
     local ok, text
-    if BAY[msg.c] then
-      if bay then
-        ok, text = bay:command(msg.c, msg.v, last_s, os.clock())
-      else
-        ok, text = false, "no bomb bay on this ship"
-      end
+    if weapons.COMMANDS[msg.c] then
+      ok, text = arms:command(msg.c, msg.v, last_s, os.clock())
     elseif REC[msg.c] then
       if msg.c == "rec_on" then
         ok, text = rec:start()
@@ -346,7 +341,7 @@ function M.run(cfg, opts)
         if ok and rec.h and not guard.call(faults, "rec", "RECORDER", rec.sample, rec, now, s, ap, bank) then
           pcall(rec.stop, rec)
         end
-        if bay then guard.call(faults, "bay", "BOMB BAY", bay.update, bay, now) end
+        guard.call(faults, "weapons", "WEAPONS", arms.step, arms, last_s, now)
         if now - sent_at >= cfg.status_period then
           guard.call(faults, "status", "STATUS", function() link:send_status(status(now)) end)
           sent_at = now
@@ -415,7 +410,7 @@ function M.run(cfg, opts)
         bank:set_device(id, nil)
       end
     end
-    if bay then bay:scan() end
+    arms:scan()
   end
 
   local function receiver()
@@ -521,6 +516,15 @@ function M.run(cfg, opts)
 
   local tasks = { control, writer, receiver }
   if cfg.gauges then tasks[#tasks + 1] = guard.forever("gauges", gauge_poll, cfg.crash_file) end
+  -- Flares: one relay step per game tick while a run is on.
+  if #cfg.flares > 0 then
+    tasks[#tasks + 1] = guard.forever("flares", function()
+      while true do
+        arms:tick(os.clock())
+        sleep(0.05)
+      end
+    end, cfg.crash_file)
+  end
   if opts.terminal then tasks[#tasks + 1] = guard.forever("terminal", terminal, cfg.crash_file) end
   parallel.waitForAny(table.unpack(tasks))
 end

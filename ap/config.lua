@@ -148,7 +148,8 @@ function M.build(profile, role, lenient)
     }
   end
   cfg.gauges = copy(profile.gauges)
-  require("ap.bombs").index(profile.bays) -- raises on a malformed bay
+  -- Raises on a malformed bay, flare list or rocket pod, or a relay used twice.
+  require("ap.bombs").index(profile.bays, { flares = profile.flares, pods = profile.pods })
   cfg.bays = copy(profile.bays or {})
   cfg.monitors = copy(profile.monitors or {})
   cfg.monitor_min_blocks = copy(profile.monitor_min_blocks)

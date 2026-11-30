@@ -31,6 +31,15 @@ M.HELP = {
   "roll <deg>   hold a bank (+ = starboard down)",
   "level       back to level",
   "dock fwd|aft|port|stbd|up|down N, turn N, here",
+  "nuke [bay]  nuclear drop (Y>=250), then:",
+  "nuke confirm  within 10 s: flares, release",
+  "flare [s]   fire the flares (default 2 s)",
+  "target X Z [Y] | target clear  weapons target",
+  "ccrp [nuke] [bay]  hold the slot over target",
+  "ccrp arm|confirm|off  auto release / stop",
+  "rockets X Z Y [radius] [count]  aim (HOVER)",
+  "rockets arm|off  fire the rounds / stop",
+  "rocket trim <f>  rocket range factor 0.5..2",
 }
 
 -- The help lines that fit a view of size rows starting at line top, with top
@@ -151,6 +160,51 @@ function M.parse(line)
       return { c = "doors", v = { state = words[2], bay = words[3] } }
     end
     return nil, "doors open|close [bay]"
+  end
+  if head == "nuke" then
+    if words[2] == "confirm" and words[3] == nil then return { c = "nuke_confirm" } end
+    if words[3] ~= nil then return nil, "nuke [bay] | nuke confirm" end
+    return { c = "nuke", v = words[2] }
+  end
+  if head == "flare" or head == "flares" then
+    local n = tonumber(words[2])
+    if (words[2] ~= nil and n == nil) or words[3] ~= nil then return nil, "flare [seconds]" end
+    return { c = "flare", v = n }
+  end
+  if head == "target" then
+    if words[2] == "clear" and words[3] == nil then return { c = "target_clear" } end
+    local x, z, y = tonumber(words[2]), tonumber(words[3]), tonumber(words[4])
+    if x == nil or z == nil or (words[4] ~= nil and y == nil) or words[5] ~= nil then
+      return nil, "target X Z [Y] | target clear"
+    end
+    return { c = "target", v = { x = x, z = z, y = y } }
+  end
+  if head == "ccrp" then
+    local sub = words[2]
+    if (sub == "arm" or sub == "confirm" or sub == "off") and words[3] == nil then return { c = "ccrp_" .. sub } end
+    local i, v = 2, { nuke = false }
+    if words[i] == "nuke" then v.nuke, i = true, i + 1 end
+    v.bay = words[i]
+    if words[i + 1] ~= nil then return nil, "ccrp [nuke] [bay] | ccrp arm | ccrp confirm | ccrp off" end
+    return { c = "ccrp", v = v }
+  end
+  if head == "rocket" or head == "rockets" then
+    local sub = words[2]
+    if sub == "trim" then
+      local f = tonumber(words[3])
+      if f == nil or words[4] ~= nil then return nil, "rocket trim <factor>" end
+      return { c = "rocket_trim", v = f }
+    end
+    if (sub == "arm" or sub == "off") and words[3] == nil then return { c = "rockets_" .. sub } end
+    local n, bad = {}, #words < 4 or #words > 6
+    for k = 2, #words do
+      n[k - 1] = tonumber(words[k])
+      if n[k - 1] == nil then bad = true end
+    end
+    if bad then
+      return nil, "rockets X Z Y [radius] [count] | rockets arm | rockets off | rocket trim <f>"
+    end
+    return { c = "rockets", v = { x = n[1], z = n[2], y = n[3], radius = n[4], count = n[5] } }
   end
   if head == "salvo" then
     if words[2] == nil then return nil, "salvo 1|3|5|10|all" end

@@ -211,6 +211,10 @@ return {
   -- doors open for door_settle s, Y >= bomb_min_altitude and
   -- bomb_min_interval s since the last salvo. Triggers pulse for bomb_pulse
   -- s; the doors close door_close_delay s after the pulse ends.
+  -- Nuclear slots (kind = "nuke") are never used by drop or salvo: 'nuke'
+  -- needs Y >= nuke_min_altitude and 'nuke confirm' within nuke_confirm s;
+  -- the flares then fire nuke_flare_before s before the release and
+  -- nuke_flare_after s after it.
   bombs = {
     bomb_min_altitude = 200,
     bomb_min_interval = 5,
@@ -218,7 +222,26 @@ return {
     door_close_delay = 10,
     bomb_pulse = 0.5,
     sizes = { 1, 3, 5, 10, "all" },
+    nuke_min_altitude = 250,
+    nuke_flare_before = 2,
+    nuke_flare_after = 1,
+    nuke_confirm = 10,
   },
+
+  -- Precision drop (CCRP, ap/ccrp.lua): the slot is released once it has
+  -- been within tolerance blocks of the target centre, at a ground speed
+  -- of at most max_speed m/s and level within 2 deg, for settle s.
+  ccrp = { tolerance = 0.3, max_speed = 0.2, settle = 0.5 },
+
+  -- Rocket pods (ap/rockets.lua). Flight law of Warium's Fire Spear rocket
+  -- (blocks, per tick): launched at speed, velocity x drag then y - gravity
+  -- then velocity x boost each tick, detonating after life ticks. A pod
+  -- refires after cooldown s (5 ticks plus a margin); its relay is on for
+  -- pulse s. An attack spreads count rounds over radius blocks; a round
+  -- goes once heading and tilt are within aim_tol deg. range_trim scales
+  -- the range the solution aims for ('rocket trim').
+  rockets = { speed = 6, boost = 1.01, drag = 0.99, gravity = 0.05, life = 70, cooldown = 0.3, pulse = 0.1,
+    radius = 8, count = 12, aim_tol = 0.5, range_trim = 1 },
 
   -- Ship abilities switched on per ship in the profile (features = { ... }).
   -- Both need four independent lift corners.

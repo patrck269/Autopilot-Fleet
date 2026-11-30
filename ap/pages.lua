@@ -351,6 +351,12 @@ M.NAV = {
       lines[#lines + 1] = { "NO ACTIVE NAV", colors.lightGray }
     end
     lines[#lines + 1] = { "NAV SPD " .. fmt(nav.speed, 0), colors.white }
+    if st.target then
+      local t = st.target
+      local cc = st.ccrp
+      lines[#lines + 1] = { "TARGET " .. fmt(t.x, 0) .. " " .. fmt(t.z, 0) .. (t.y and (" Y " .. fmt(t.y, 0)) or "")
+        .. ((cc and cc.state ~= "OFF") and ("  CCRP " .. cc.state) or ""), colors.cyan }
+    end
     lines[#lines + 1] = { "ROUTE " .. tostring(nav.route_n or 0) .. " legs", colors.white }
     lines[#lines + 1] = { "WPT " .. table.concat(nav.points or {}, " "), colors.lightGray }
     local y = a.y + 2
@@ -502,7 +508,7 @@ local function cell_text(key)
 end
 
 M.BOMB = {
-  id = "BOMB", title = "Bomb bays, salvo, doors and drop",
+  id = "BOMB", title = "Bomb bays, salvo, doors, drop and weapons",
   osb = function(ctx, d)
     local b = ctx.st and ctx.st.bays
     local size = b and b.size
@@ -520,19 +526,65 @@ M.BOMB = {
       buttons.L1 = { label = open and "DOOR\nCLOSE" or "DOOR\nOPEN", lit = open,
         action = function(x) x.send("doors", { state = open and "close" or "open", bay = bay.name }) end }
     end
-    buttons.L2 = { label = "DROP\n" .. (b and b.preview and #b.preview or 0), warn = b ~= nil and b.reason == nil,
-      action = function(x) x.send("drop") end }
-    buttons.R1 = { label = armed and "CONF\nRELOAD" or "RELOAD", warn = armed, action = function(x)
-      if armed then
-        x.arm.reload = nil
-        x.send("reload")
-      else
-        x.arm.reload = x.now
-      end
-    end }
+    -- A ship with rocket pods and no bay has no drop or reload.
+    local no_bays = ctx.st ~= nil and ctx.st.s ~= nil and b == nil
+    if not no_bays then
+      buttons.L2 = { label = "DROP\n" .. (b and b.preview and #b.preview or 0), warn = b ~= nil and b.reason == nil,
+        action = function(x) x.send("drop") end }
+      buttons.R1 = { label = armed and "CONF\nRELOAD" or "RELOAD", warn = armed, action = function(x)
+        if armed then
+          x.arm.reload = nil
+          x.send("reload")
+        else
+          x.arm.reload = x.now
+        end
+      end }
+    end
     if b and #b.list > 1 and d then
       buttons.R2 = { label = "BAY\n" .. shown_bay(b, d) .. "/" .. #b.list,
         action = function() d.bay = shown_bay(b, d) % #b.list + 1 end }
+    end
+    -- Nuclear release from the shown bay: the second press within 3 s
+    -- sends 'nuke' and 'nuke confirm'.
+    if bay and bay.has_nukes then
+      local nuke_armed = ctx.arm.nuke and ctx.now - ctx.arm.nuke < 3
+      buttons.L3 = { label = nuke_armed and "CONF\nNUKE" or "NUKE", warn = true, action = function(x)
+        if nuke_armed then
+          x.arm.nuke = nil
+          x.send("nuke", bay.name)
+          x.send("nuke_confirm")
+        else
+          x.arm.nuke = x.now
+        end
+      end }
+    end
+    local st = ctx.st or {}
+    local cc, rk = st.ccrp, st.rockets
+    local cc_on = cc and cc.state ~= "OFF"
+    if b then
+      buttons.L4 = { label = cc_on and "CCRP\nOFF" or "CCRP", lit = cc_on,
+        action = function(x) x.send(cc_on and "ccrp_off" or "ccrp", not cc_on and { nuke = false } or nil) end }
+    end
+    if rk and (rk.state == "AIMING" or rk.state == "READY") then
+      if not rk.armed then
+        buttons.R3 = { label = "RKT\nARM", warn = true, action = function(x) x.send("rockets_arm") end }
+      end
+      buttons.R4 = { label = "RKT\nOFF", action = function(x) x.send("rockets_off") end }
+    elseif cc_on and cc.state ~= "RELEASED" and not cc.armed then
+      -- A nuke needs the second press within 3 s ('ccrp arm', 'ccrp confirm').
+      local arm_armed = ctx.arm.ccrp and ctx.now - ctx.arm.ccrp < 3
+      buttons.R3 = { label = cc.nuke and (arm_armed and "CONF\nARM" or "ARM") or "ARM", warn = true,
+        action = function(x)
+          if not cc.nuke then
+            x.send("ccrp_arm")
+          elseif arm_armed then
+            x.arm.ccrp = nil
+            x.send("ccrp_arm")
+            x.send("ccrp_confirm")
+          else
+            x.arm.ccrp = x.now
+          end
+        end }
     end
     return buttons
   end,
@@ -542,12 +594,48 @@ M.BOMB = {
     local bay = b and b.list[n]
     header(c, a, (b and #b.list > 1 and bay) and ("BOMB BAY " .. bay.name .. " " .. n .. "/" .. #b.list) or "BOMB BAY", ctx)
     if no_data(c, a, ctx) then return end
-    if not bay then return end
+    local st = ctx.st
+    -- Weapon lines under the bay: rockets (second line), target, CCRP, nuke.
+    local extra = {}
+    local rk = st.rockets
+    if rk then
+      local text = "RKT " .. tostring(rk.state)
+      if rk.state ~= "OFF" then
+        text = text .. (rk.armed and " ARMED " or " ") .. tostring(rk.fired or 0) .. "/" .. tostring(rk.count or 0)
+          .. "  EL " .. fmt(rk.elevation, 1) .. "  R " .. fmt(rk.range, 0)
+      end
+      extra[#extra + 1] = { text, rk.armed and colors.orange or colors.white }
+    end
+    if st.target then
+      extra[#extra + 1] = { "TARGET " .. fmt(st.target.x, 0) .. " " .. fmt(st.target.z, 0)
+        .. (st.target.y and (" Y " .. fmt(st.target.y, 0)) or ""), colors.cyan }
+    end
+    local cc = st.ccrp
+    if cc and cc.state ~= "OFF" then
+      extra[#extra + 1] = { "CCRP " .. cc.state .. (cc.nuke and " NUKE" or "") .. (cc.armed and " ARMED" or "")
+        .. "  off " .. fmt(cc.err, 2) .. " blk", cc.state == "READY" and colors.lime or colors.orange }
+    end
+    if b and b.nuke and b.nuke.state ~= "OFF" then
+      extra[#extra + 1] = { "NUKE " .. b.nuke.state .. " " .. tostring(b.nuke.key or ""), colors.red }
+    end
+    if not bay then
+      local y = a.y + 2
+      for _, l in ipairs(extra) do
+        for _, part in ipairs(wrap(l[1], a.w)) do
+          if y < a.y + a.h then
+            c:write(a.x, y, part, l[2])
+            y = y + 1
+          end
+        end
+      end
+      return
+    end
     local next_set = {}
     for _, key in ipairs(b.preview or {}) do next_set[key] = true end
     local function bg(sl)
       if not sl.present then return colors.red end
       if sl.used then return colors.gray end
+      if sl.kind == "nuke" then return colors.orange end
       if next_set[sl.key] then return colors.yellow end
       return colors.lime
     end
@@ -605,9 +693,14 @@ M.BOMB = {
     for i, key in ipairs(b.preview or {}) do preview[i] = cell_text(key) end
     local lines = {
       { "LOADED " .. b.left .. "/" .. b.total .. "  SALVO " .. tostring(b.size), colors.white },
-      doors,
-      { "NEXT DROP: " .. (b.reason or "READY"), b.reason and colors.red or colors.lime },
     }
+    if rk then lines[#lines + 1] = table.remove(extra, 1) end
+    lines[#lines + 1] = doors
+    lines[#lines + 1] = { "NEXT DROP: " .. (b.reason or "READY"), b.reason and colors.red or colors.lime }
+    if bay.has_nukes then
+      lines[#lines + 1] = { "NUKES " .. bay.nukes_left, bay.nukes_left > 0 and colors.red or colors.gray }
+    end
+    for _, l in ipairs(extra) do lines[#lines + 1] = l end
     if not labelled then lines[#lines + 1] = { "Next: " .. table.concat(preview, ","), colors.yellow } end
     if ctx.reply then lines[#lines + 1] = { ctx.reply, colors.lightGray } end
     for _, l in ipairs(lines) do
@@ -845,10 +938,10 @@ M.UFC = {
   end,
 }
 
--- The pages this ship has: BOMB only with a bomb bay.
+-- The pages this ship has: BOMB only with a bomb bay or rocket pods.
 function M.list(cfg)
   local list = { M.PFD, M.AP, M.HSI, M.NAV, M.DOCK, M.ENG }
-  if #cfg.bays > 0 then list[#list + 1] = M.BOMB end
+  if #cfg.bays > 0 or #(cfg.pods or {}) > 0 then list[#list + 1] = M.BOMB end
   for _, p in ipairs({ M.CAL, M.SYS, M.UFC }) do list[#list + 1] = p end
   return list
 end

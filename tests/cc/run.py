@@ -4,7 +4,7 @@ Usage: python tests/cc/run.py <path to CraftOS-PC_console.exe> [--ship motor|rsc
 
 Each hardware family has its own harness, hull model and test ship:
   motor  tests/cc/harness_motor.lua, tests/world_motor.lua, tests/ships/bomber.lua
-         scenarios both, missing, velocity, nav, fault, setup
+         scenarios both, missing, velocity, nav, fault, weapons, setup
   rsc    tests/cc/harness_rsc.lua, tests/world_rsc.lua, tests/ships/rsc.lua
          scenarios both, missing, flight, nav, fault
 Without --ship every scenario of both families runs (motor first). Each
@@ -23,7 +23,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 FAMILIES = {
-    "motor": {"ship": "bomber", "scenarios": ["both", "missing", "velocity", "nav", "fault", "setup"]},
+    "motor": {"ship": "bomber", "scenarios": ["both", "missing", "velocity", "nav", "fault", "weapons", "setup"]},
     "rsc": {"ship": "rsc", "scenarios": ["both", "missing", "flight", "nav", "fault"]},
 }
 

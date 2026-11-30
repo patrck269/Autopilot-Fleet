@@ -16,6 +16,7 @@ local FILES = {
   "ap/bombbay.lua",
   "ap/bombs.lua",
   "ap/canvas.lua",
+  "ap/ccrp.lua",
   "ap/checks.lua",
   "ap/cmdline.lua",
   "ap/command.lua",
@@ -24,6 +25,7 @@ local FILES = {
   "ap/defaults.lua",
   "ap/drivers/motor.lua",
   "ap/drivers/rsc.lua",
+  "ap/flares.lua",
   "ap/flight.lua",
   "ap/guard.lua",
   "ap/heading.lua",
@@ -40,12 +42,14 @@ local FILES = {
   "ap/rcscheck.lua",
   "ap/recorder.lua",
   "ap/rls.lua",
+  "ap/rockets.lua",
   "ap/setup.lua",
   "ap/speed.lua",
   "ap/station.lua",
   "ap/store.lua",
   "ap/telemetry.lua",
   "ap/util.lua",
+  "ap/weapons.lua",
 }
 
 local ship, commit = ...

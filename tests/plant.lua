@@ -50,7 +50,8 @@ function P.new(opts)
   P.sims[#P.sims + 1] = sim
   local ctl_every = math.floor(cfg.loop_period / 0.05 + 0.5)
 
-  -- Advance seconds of game time. hook(sim, s) runs after each control step.
+  -- Advance seconds of game time. hook(sim, s) runs after each control step;
+  -- sim.on_tick(sim, t), when set, once every game tick (after the step).
   function sim.run(seconds, hook)
     local n = math.floor(seconds / 0.05 + 0.5)
     for _ = 1, n do
@@ -63,6 +64,7 @@ function P.new(opts)
         for _, id in ipairs(lay.order) do bank:set(id, out[id]) end
         if hook then hook(sim, s) end
       end
+      if sim.on_tick then sim.on_tick(sim, w.t) end
       -- The flight computer polls the stressometer every 0.5 s.
       if w.stress and w.tick % 10 == 0 and bank.set_stress then
         local su, cap = w.stress()

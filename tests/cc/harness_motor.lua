@@ -1,5 +1,6 @@
 -- Runs inside CraftOS-PC (see tests/cc/run.py). Installs ten fake electric
--- motors, 47 fake redstone relays, a wired modem and four monitors into the
+-- motors, the test bomber's fake redstone relays (bays, flares, rocket
+-- pods), a wired modem and four monitors into the
 -- real CC peripheral API, flies tests/world.lua in a coroutine, starts the
 -- real /ap_start.lua (the repo's startup.lua) and drives the MFDs through
 -- monitor_touch events and the terminal through char/key events.
@@ -111,8 +112,12 @@ for id, c in pairs(cfg.actuators) do
   fake[c.name] = { "electric_motor", w.devices[id] }
 end
 -- Relays log every output change: relay_log[id] = { { t, side, value }, ... }
+-- (13..58 bombs, 59 doors, 80..83 the two nukes, 90 flares, 91/92 pods).
 local relay_log = {}
-for id = 13, 59 do
+local RELAY_IDS = {}
+for id = 13, 59 do RELAY_IDS[#RELAY_IDS + 1] = id end
+for _, id in ipairs({ 80, 81, 82, 83, 90, 91, 92 }) do RELAY_IDS[#RELAY_IDS + 1] = id end
+for _, id in ipairs(RELAY_IDS) do
   relay_log[id] = {}
   fake["redstone_relay_" .. id] = { "redstone_relay", {
     setOutput = function(side, value)
@@ -681,8 +686,61 @@ function term_shows(text)
   return term_text():find(text, 1, true) ~= nil
 end
 
+-- Did any of the relays ids get an output turned on? The first such id.
+local function fired(ids)
+  for _, id in ipairs(ids) do
+    for _, e in ipairs(relay_log[id]) do
+      if e[3] == true then return id end
+    end
+  end
+  return nil
+end
+
+local function weapons_script()
+  local NUKES = { 80, 81, 82, 83 }
+  sleep(2)
+  check(shows("monitor_5", "BOMB BAY MAIN 1/2"), "monitor_5 shows BOMB, bay MAIN of two")
+  check(not shows("monitor_5", "NUKE"), "bay MAIN has no NUKE button")
+  press("monitor_5", "R2") -- BAY 1/2 -> SPECIAL
+  sleep(0.5)
+  check(shows("monitor_5", "BOMB BAY SPECIAL 2/2") and shows("monitor_5", "NUKE"),
+    "bay SPECIAL shows the NUKE button", screen("monitor_5"))
+  dump("bay SPECIAL")
+  press("monitor_5", "L3") -- NUKE (arms the confirm)
+  check(shows("monitor_5", "CONF"), "the first NUKE press only asks for CONF NUKE")
+  sleep(1)
+  check(fired(NUKES) == nil and not term_shows("nuke needs"), "nothing is sent or fired on the first press")
+  press("monitor_5", "L3") -- CONF NUKE: 'nuke' then 'nuke confirm'
+  check(wait_for(function() return term_shows("REJECTED") end, 3) ~= nil, "CONF NUKE sends the nuke, refused on the ground",
+    term_text())
+  check(fired(NUKES) == nil, "no nuke relay fired on the ground", tostring(fired(NUKES)))
+  dump("CONF NUKE on the ground")
+
+  -- The terminal redraws every 0.5 s: wait for a reply to show.
+  local function answers(text) return wait_for(function() return term_shows(text) end, 3) ~= nil end
+  type_line("target 30 -12 64")
+  check(answers("target 30 -12 Y 64"), "'target 30 -12 64' answers", term_text())
+  check(wait_for(function() return shows("monitor_5", "TARGET 30 -12 Y 64") end, 3) ~= nil, "BOMB shows the target")
+  type_line("ccrp")
+  check(answers("REJECTED: ccrp needs HOVER or a NAV stop"), "'ccrp' answers (refused in STBY)", term_text())
+  type_line("rockets 250 0 64")
+  check(answers("REJECTED: attitude hold is off for this ship"), "'rockets' answers (attitude off)", term_text())
+  type_line("rockets arm")
+  check(answers("REJECTED: no rocket solution"), "'rockets arm' answers", term_text())
+  local mark = #relay_log[90]
+  type_line("flare 1")
+  check(answers("flares for 1.0 s"), "'flare 1' answers", term_text())
+  sleep(1.5)
+  local changes_90 = #relay_log[90] - mark
+  check(changes_90 >= 6 * 10, "the flare relay switches about every tick for 1 s", changes_90 .. " output writes")
+  local last = relay_log[90][#relay_log[90]]
+  check(last ~= nil and last[3] == false, "the flare relay ends off")
+  dump("weapons commands")
+end
+
 local scripts = {
   both = both_script, missing = missing_script, velocity = velocity_script, nav = nav_script, fault = fault_script,
+  weapons = weapons_script,
 }
 local ok, err = pcall(parallel.waitForAny,
   physics,

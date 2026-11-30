@@ -113,6 +113,12 @@ function M.flight(cfg, env, role)
     warnings[#warnings + 1] = "Missing bomb relays: " .. table.concat(shown, ",")
       .. (#missing > 8 and (" (+" .. (#missing - 8) .. " more)") or "")
   end
+  for _, r in ipairs(cfg.flares or {}) do
+    if not relay_present(r) then warnings[#warnings + 1] = "Missing flare relay " .. r end
+  end
+  for _, p in ipairs(cfg.pods or {}) do
+    if not relay_present(p.relay) then warnings[#warnings + 1] = "Missing rocket pod relay " .. p.relay end
+  end
   return errors, warnings
 end
 

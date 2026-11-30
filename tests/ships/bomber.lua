@@ -21,11 +21,15 @@ return {
   downstream = nil,
   monitors = {},
   monitor_min_blocks = nil,
-  -- One bay, 46 bombs in two columns (x 0 = port, 1 = starboard) of 23
+  -- Bay MAIN: 46 bombs in two columns (x 0 = port, 1 = starboard) of 23
   -- rows (y 1 = bow end). The door relay closes the doors when powered.
+  -- Its origin (the x = 0, y = 0 point) is the model hull's shipyard
+  -- origin, the centre of mass. Bay SPECIAL: two nuclear slots of two
+  -- relays each, no doors. One flare relay; two rocket pods along the bow.
   bays = {
     {
       name = "MAIN",
+      origin = { x = 0, y = 0, z = 0 },
       doors = { { relay = "redstone_relay_59", open_signal = false } },
       slots = {
         { relays = { "redstone_relay_13" }, x = 0, y = 22 },
@@ -76,6 +80,19 @@ return {
         { relays = { "redstone_relay_58" }, x = 1, y = 1 },
       },
     },
+    {
+      name = "SPECIAL",
+      doors = {},
+      slots = {
+        { relays = { "redstone_relay_80", "redstone_relay_81" }, x = 3, y = 10, kind = "nuke" },
+        { relays = { "redstone_relay_82", "redstone_relay_83" }, x = 3, y = 12, kind = "nuke" },
+      },
+    },
+  },
+  flares = { "redstone_relay_90" },
+  pods = {
+    { name = "L", relay = "redstone_relay_91", yaw = 0, pitch = 0 },
+    { name = "R", relay = "redstone_relay_92", yaw = 0, pitch = 0 },
   },
   damage = { reallocate = false },
   tuning = {},

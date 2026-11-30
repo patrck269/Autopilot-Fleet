@@ -73,6 +73,11 @@ do
   check(ok == false and text == "needs independent lift engines", "pitch 10 refused", tostring(text))
   ok, text = sim.ap:command({ c = "roll", v = 10 }, sim.s)
   check(ok == false and text == "needs independent lift engines", "roll 10 refused", tostring(text))
+  local none = function() return nil end
+  local arms = require("ap.weapons").new(sim.cfg, { isPresent = none, getType = none, wrap = none },
+    { load = none, save = function() return true end }, sim.ap, sim.tel)
+  ok, text = arms:command("rockets", { x = 100, z = 0, y = 64 }, sim.s, sim.w.t)
+  check(ok == false and text == "needs independent lift engines", "rockets 100 0 64 refused", tostring(text))
   -- The same 90 deg cruise turn with and without bank: the same commands.
   local function trace(bank)
     math.randomseed(3)

@@ -1,7 +1,10 @@
 -- Bomb bays on the flight computer: wraps the bays' redstone relays (from
 -- the ship profile), keeps the record of used bombs and the salvo size on
--- disk ({ used = { slot keys }, size = n|"all" }), and turns bay commands
--- into ap/bombs.lua calls.
+-- disk ({ used = { slot keys }, size = n|"all" }), turns bay commands into
+-- ap/bombs.lua calls, and runs the nuclear release: 'nuke' checks and asks
+-- for 'nuke confirm' within nuke_confirm s; confirmed, the flares fire
+-- (self.flares, ap/flares.lua) for nuke_flare_before s, the checks are made
+-- again and the slot released, and the flares go on for nuke_flare_after s.
 local bombs = require("ap.bombs")
 
 local M = {}
@@ -25,8 +28,9 @@ local function sizes_text(sizes)
   return parts[1] or ""
 end
 
--- cfg: full config. P: peripheral API. store: ap/store.lua.
-function M.new(cfg, P, store)
+-- cfg: full config. P: peripheral API. store: ap/store.lua. log(text):
+-- event log (optional).
+function M.new(cfg, P, store, log)
   local idx = bombs.index(cfg.bays)
   local self = setmetatable({
     cfg = cfg.bombs,
@@ -38,6 +42,11 @@ function M.new(cfg, P, store)
     relays = {},
     preview = nil,
     preview_key = nil,
+    log = log or function() end,
+    flares = nil,  -- ap/flares.lua object (set by ap/weapons.lua), or nil
+    -- Nuclear release: { state = "CONFIRM"|"FLARES"|"RELEASED"|"OFF", t, key,
+    -- bay, t0, recheck } or nil.
+    nuke = nil,
   }, M)
   local saved = store.load(self.file)
   if type(saved) == "table" and type(saved.used) == "table" and size_ok(self.cfg.sizes, saved.size) then
@@ -108,12 +117,82 @@ local function which(self, name)
   return i
 end
 
+-- The first unused nuclear slot whose relays are all present, of bay one
+-- (a number) or of any bay: slot, or nil.
+function M:nuke_slot(one)
+  for _, sl in ipairs(self.idx.slots) do
+    if sl.kind == "nuke" and (one == nil or sl.bay == one) and not self.b.used[sl.key]
+      and bombs.slot_present(sl, self.relays) then
+      return sl
+    end
+  end
+  return nil
+end
+
+-- Why slot key (kind) cannot be released now, or nil. s: telemetry.
+function M:release_reason(key, now, s)
+  local sl = self.idx.by_key[key]
+  if not sl then return "no slot " .. tostring(key) end
+  if self.b.used[key] then return "slot " .. key .. " already used" end
+  if not bombs.slot_present(sl, self.relays) then return "slot " .. key .. " relay missing" end
+  local y = s and s.y
+  if sl.kind == "nuke" then
+    local min = self.cfg.nuke_min_altitude
+    if type(y) ~= "number" or y < min then return "nuke needs Y >= " .. min end
+  end
+  return bombs.check(self.b, now, y, self.idx, self.relays, self.cfg, sl.bay, sl.kind)
+end
+
+-- Release one slot now (checked first). Returns true, or false and why.
+function M:release_slot(key, now, s)
+  local why = self:release_reason(key, now, s)
+  if why then return false, why end
+  bombs.release(self.b, now, self.idx, self.relays, self.cfg, { key }, function() self:save() end)
+  self.preview_key = nil
+  return true
+end
+
+-- Start the nuclear sequence for slot key: flares now, the release after
+-- nuke_flare_before s if the checks (and recheck(), when given: nil or a
+-- reason) still pass.
+function M:start_nuke(key, now, recheck)
+  local c = self.cfg
+  local sl = self.idx.by_key[key]
+  self.nuke = { state = "FLARES", t = now, t0 = now, key = key, bay = sl and sl.bay, recheck = recheck }
+  if self.flares then self.flares:run(now, c.nuke_flare_before + c.nuke_flare_after) end
+  self.log("NUKE " .. key .. " FLARES")
+end
+
+-- Is a nuclear sequence (flares, then the release) running?
+function M:nuke_running()
+  return self.nuke ~= nil and self.nuke.state == "FLARES"
+end
+
 -- Handle a bay command. s: latest telemetry. Returns ok, text.
 --   doors { state = "open"|"close", bay = name|nil } (a plain "open" or
 --         "close" is accepted too); no bay: every bay with doors
 --   drop  bay name or nil; salvo n|"all"; reload bay name or nil
+--   nuke  bay name or nil; nuke_confirm
 function M:command(c, v, s, now)
   local b, cfg, idx = self.b, self.cfg, self.idx
+  if c == "nuke" then
+    if self:nuke_running() then return false, "nuke sequence running" end
+    local one, err = which(self, v)
+    if one == false then return false, err end
+    local sl = self:nuke_slot(one)
+    if not sl then return false, one and ("no nuke left in bay " .. idx.bays[one].name) or "no nuke left" end
+    local why = self:release_reason(sl.key, now, s)
+    if why then return false, why end
+    self.nuke = { state = "CONFIRM", t = now, key = sl.key, bay = sl.bay }
+    return true, "NUKE " .. sl.key .. " READY: type 'nuke confirm' within " .. cfg.nuke_confirm .. " s"
+  elseif c == "nuke_confirm" then
+    local n = self.nuke
+    if not (n and n.state == "CONFIRM" and now - n.t <= cfg.nuke_confirm) then
+      return false, "no nuke waiting for confirmation"
+    end
+    self:start_nuke(n.key, now)
+    return true, "NUKE " .. n.key .. ": flares, release in " .. cfg.nuke_flare_before .. " s"
+  end
   if c == "doors" then
     if type(v) == "string" then v = { state = v } end
     if type(v) ~= "table" or (v.state ~= "open" and v.state ~= "close") then
@@ -162,9 +241,27 @@ function M:command(c, v, s, now)
   return false, "unknown bay command " .. tostring(c)
 end
 
--- Ends trigger pulses and closes the doors when due. Call every loop.
-function M:update(now)
+-- Ends trigger pulses and closes the doors when due, and runs the nuclear
+-- sequence. s: latest telemetry (for the release checks). Call every loop.
+function M:update(now, s)
   bombs.update(self.b, now, self.idx, self.relays, self.cfg)
+  local n = self.nuke
+  if not n then return end
+  if n.state == "CONFIRM" and now - n.t > self.cfg.nuke_confirm then
+    n.state, n.t = "OFF", now
+  elseif n.state == "FLARES" and now >= n.t0 + self.cfg.nuke_flare_before then
+    local why = self:release_reason(n.key, now, s) or (n.recheck and n.recheck())
+    if why then
+      if self.flares then self.flares:stop() end
+      n.state, n.t, n.reason = "OFF", now, why
+      self.log("NUKE ABORTED: " .. why)
+    else
+      bombs.release(self.b, now, self.idx, self.relays, self.cfg, { n.key }, function() self:save() end)
+      self.preview_key = nil
+      n.state, n.t = "RELEASED", now
+      self.log("NUKE RELEASED " .. n.key)
+    end
+  end
 end
 
 -- Bay state for the displays. y: current altitude.
@@ -186,13 +283,18 @@ function M:status(now, y)
     self.preview, self.preview_why = keys or {}, (not keys) and why or nil
   end
   local list = {}
+  local total = 0
   for i, bay in ipairs(idx.bays) do
     local d = b.doors[i]
     local slots = {}
+    local nukes = 0
     for _, n in ipairs(bay.slots) do
       local sl = idx.slots[n]
-      slots[#slots + 1] = { key = sl.key, x = sl.x, y = sl.y, used = b.used[sl.key] == true,
-        present = bombs.slot_present(sl, self.relays) }
+      local present = bombs.slot_present(sl, self.relays)
+      slots[#slots + 1] = { key = sl.key, x = sl.x, y = sl.y, kind = sl.kind, used = b.used[sl.key] == true,
+        present = present }
+      if sl.kind == "bomb" then total = total + 1 end
+      if sl.kind == "nuke" and present and not b.used[sl.key] then nukes = nukes + 1 end
     end
     list[i] = {
       name = bay.name,
@@ -200,16 +302,22 @@ function M:status(now, y)
       door_present = bombs.doors_present(idx, i, self.relays),
       doors_open = d.open,
       door_open_for = d.open and d.opened_at and (now - d.opened_at) or nil,
+      has_origin = bay.origin ~= nil,
+      has_nukes = bombs.bay_has(idx, i, "nuke"),
+      nukes_left = nukes,
       slots = slots,
     }
   end
+  local n = self.nuke
   return {
     size = b.size,
     sizes = cfg.sizes,
     reason = reason or self.preview_why,
     preview = self.preview,
-    total = #idx.slots,
+    total = total,
     left = #available,
+    nukes_left = #bombs.available(b, idx, self.relays, nil, "nuke"),
+    nuke = { state = n and n.state or "OFF", t = n and n.t, key = n and n.key },
     list = list,
   }
 end
