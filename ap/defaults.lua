@@ -267,7 +267,7 @@ return {
     detect = true,
     reallocate = false,
     -- (The plan had 4 deg for 1.5 s. In the model an off-centre load tilts
-    -- the hull to 4.9 deg for 1.5 s before the trims learn it; a dead corner
+    -- the hull to 4.9 deg for 1.5 s before the lift scales learn it; a dead corner
     -- passes 10 deg within 1 s, and two dead corners pass 25 deg, the
     -- impact limit, 0.7 s after 8.)
     tilt_deg = 8,         -- |pitch| + |roll| this far toward one corner (both at least 1 deg) ...

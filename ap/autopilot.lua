@@ -645,7 +645,7 @@ function M:damage_step(s, now)
     end
   end
   if self.impact_active and not dmg.impact_until then
-    -- Recovered: relearn faster for a while, the trims from scratch.
+    -- Recovered: relearn faster for a while.
     self.impact_active = false
     self.boost_until = now + c.impact_boost
     -- The load may have moved: the corner scales learn it afresh.
