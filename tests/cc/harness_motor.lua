@@ -114,7 +114,7 @@ end
 local relay_log = {}
 for id = 13, 59 do
   relay_log[id] = {}
-  fake[cfg.bombs.relay_prefix .. id] = { "redstone_relay", {
+  fake["redstone_relay_" .. id] = { "redstone_relay", {
     setOutput = function(side, value)
       local log = relay_log[id]
       log[#log + 1] = { os.clock(), side, value }

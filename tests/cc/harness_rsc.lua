@@ -116,8 +116,8 @@ local fake = {}
 for id, c in pairs(cfg.actuators) do
   fake[c.name] = { "Create_RotationSpeedController", w.devices[id] }
 end
-fake[cfg.speedometer] = { "Create_Speedometer", { getSpeed = function() return 256 end } }
-fake[cfg.stressometer] = { "Create_Stressometer", {
+fake[cfg.gauges.speedometer] = { "Create_Speedometer", { getSpeed = function() return 256 end } }
+fake[cfg.gauges.stressometer] = { "Create_Stressometer", {
   getStress = function() return 120000 end, getStressCapacity = function() return 479231 end } }
 fake.back = { "modem", modem }
 for name, m in pairs(monitors) do fake[name] = { "monitor", m.obj } end
