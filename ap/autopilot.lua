@@ -23,6 +23,7 @@ local rcscheck = require("ap.rcscheck")
 local layout = require("ap.layout")
 local level = require("ap.level")
 local damage = require("ap.damage")
+local alloc = require("ap.alloc")
 local nav = require("ap.nav")
 local station = require("ap.station")
 
@@ -33,6 +34,16 @@ M.MODES = { STBY = true, HOVER = true, CRUISE = true, NAV = true, KILL = true, D
 -- Modes in which the autopilot flies the hull.
 M.FLYING = { HOVER = true, CRUISE = true, NAV = true }
 local RCS = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
+-- Held tilt: acceleration (m/s^2) the pushers' or the RCS's props may lag
+-- what the tilt asks of them before the attitude target waits for them.
+local ALLOC_LAG = 0.13
+-- The RCS's lag counts this much more (sideways drift is held more weakly).
+local SWAY_LAG_WEIGHT = 1.3
+-- Held tilt: largest lead (deg) of the attitude target over the hull.
+local ATT_LEAD = 3
+-- Held tilt: share of each 0.5 s window's unmodelled level-frame push taken
+-- into the allocation's correction (an observer on the model's error).
+local TRIM_RATE = 0.3
 
 -- saved: prior calibration ({ k =, A =, Dn =, yaw_b =, rcs_cap =, bow =, station = }) or nil.
 -- sea_rho: air density at sea level (seeds the hover guess; the learned
@@ -55,14 +66,17 @@ function M.new(cfg, saved, sea_rho, tel, opts)
     cfg = cfg,
     tel = tel,
     mode = "STBY",
-    tgt = { alt = nil, brg = nil, spd = 0 },
+    tgt = { alt = nil, brg = nil, spd = 0, pitch = 0, roll = 0 },
+    att = { pitch = 0, roll = 0 }, -- attitude target the levelling holds (slewed toward tgt + auto_roll)
+    auto_roll = 0,                 -- bank into the turn (features.bank)
+    tilt_trim = { f = 0, s = 0 },  -- held tilt: unmodelled level-frame push (m/s^2, ap.tilt_observe)
     alt = altitude.new(cfg, saved, sea_rho),
     spd = speed.new(cfg, saved, sea_rho),
     hdg = heading.new(cfg, saved, sea_rho),
     motion = motion.new(cfg, tel, sea_rho),
     sea_rho = sea_rho or 1,
     -- Four lift corners are levelled; a single lift has nothing to trim.
-    level = #layout.of(cfg).groups.lift == 4 and level.new(cfg) or nil,
+    level = #layout.of(cfg).groups.lift == 4 and level.new(cfg, saved and saved.lift_scale) or nil,
     nav = nav.new(cfg, opts and opts.nav),
     station = station.new(cfg, saved, layout.of(cfg).cap.thrust, layout.of(cfg).cap.rcs),
     station_pt = nil,  -- point station keeping holds this step ({ x, z }) or nil
@@ -388,6 +402,20 @@ function M:command(msg, s)
     self.rcs_found = nil
     self:log("RCS LAYOUT SAVED")
     return true, "rcs layout saved; the flight computer restarts with it"
+  elseif c == "pitch" then
+    if not util.finite(v) then return false, "pitch must be a number" end
+    local ok, text = self:set_attitude(v, nil)
+    if ok then self:log("PITCH " .. util.fmt(v)) end
+    return ok, text
+  elseif c == "roll" then
+    if not util.finite(v) then return false, "roll must be a number" end
+    local ok, text = self:set_attitude(nil, v)
+    if ok then self:log("ROLL " .. util.fmt(v)) end
+    return ok, text
+  elseif c == "level" then
+    local ok, text = self:set_attitude(0, 0)
+    if ok then self:log("LEVEL") end
+    return ok, ok and "level" or text
   elseif c == "damage" then
     local dead = self.damage:dead_list()
     if #dead == 0 then
@@ -422,7 +450,147 @@ function M:put_lift(out, L, s, dt)
     return
   end
   local active = not self.alt.grounded and (self.motion.frame_ok or self.bow_learned)
-  for id, rpm in pairs(self.level:mix(L, s, dt, active, self.gone)) do out[id] = rpm end
+  -- The corner scales learn only with the hull held level, and not while a
+  -- hit is being recovered from.
+  local learning = math.abs(self.att.pitch) <= 2 and math.abs(self.att.roll) <= 2
+    and not (self.cfg.damage.reallocate and self.damage.impact_until)
+  for id, rpm in pairs(self.level:mix(L, s, dt, active, self.gone, self.att, learning)) do out[id] = rpm end
+end
+
+-- Held tilt: the level-frame push the models miss (thrust strength, lift
+-- share at this attitude), from 0.5 s windows of measured acceleration
+-- against what the props should make (f_now, sw_now: level-frame forces).
+-- Returns to 0 once the hull is level again.
+function M:tilt_observe(s, now, f_now, sw_now, dens, auth)
+  local tr = self.tilt_trim
+  if not self:tilted() then
+    tr.f, tr.s, tr.win = tr.f * 0.9, tr.s * 0.9, nil
+    return
+  end
+  local w = tr.win
+  local hl = math.sqrt(s.fwd.x ^ 2 + s.fwd.z ^ 2)
+  if hl <= 0 then return end
+  local hx, hz = s.fwd.x / hl, s.fwd.z / hl
+  if not w then
+    tr.win = { t0 = now, vx = s.vx, vz = s.vz, f = 0, sw = 0, n = 0, drag = 0 }
+    return
+  end
+  w.f, w.sw, w.n = w.f + f_now, w.sw + sw_now, w.n + 1
+  w.drag = w.drag + self.spd:drag(s.v_fwd)
+  local span = now - w.t0
+  if span < 0.5 then return end
+  tr.win = nil
+  local ax, az = (s.vx - w.vx) / span, (s.vz - w.vz) / span
+  local a_f, a_s = ax * hx + az * hz, ax * -hz + az * hx
+  local miss_f = a_f - (self.spd.A * dens * w.f / w.n - w.drag / w.n)
+  local miss_s = a_s - auth * w.sw / w.n
+  tr.f = tr.f + TRIM_RATE * (miss_f - tr.f)
+  tr.s = tr.s + TRIM_RATE * (miss_s - tr.s)
+end
+
+-- Is a tilt held (or being slewed to), beyond 2 deg?
+function M:tilted()
+  return self:alloc_on() and (math.abs(self.att.pitch) > 2 or math.abs(self.att.roll) > 2)
+end
+
+-- Level-frame fore/aft force and sideways force (normalised as the speed
+-- and sideways loops count them) that collective lift RPM L, rear thrust
+-- RPM T and sway force sw make on the hull at its present attitude.
+function M:level_equiv(s, L, T, sw, inflow)
+  local dens = self.spd:density(s)
+  local kr = self.alt.k * s.rho * self.alt:lift_share(inflow or 0)
+  local a_full = self.spd.A * dens
+  local auth = math.max(self.motion:sway_authority(), self.cfg.heading.min_sway_authority) * dens
+  local cap = self.lay.cap.thrust
+  local a_l, a_t, a_s = kr * util.ssq(L), a_full * util.ssq(T) / (cap * cap), auth * sw
+  local w = {}
+  for _, k in ipairs({ "x", "y", "z" }) do w[k] = a_l * s.up[k] + a_t * s.fwd[k] + a_s * s.right[k] end
+  local hl = math.sqrt(s.fwd.x * s.fwd.x + s.fwd.z * s.fwd.z)
+  if hl <= 0 then return a_t / a_full, sw end
+  local hx, hz = s.fwd.x / hl, s.fwd.z / hl
+  return (w.x * hx + w.z * hz) / a_full, (w.x * -hz + w.z * hx) / auth
+end
+
+-- Held attitude and banked turns need four independent lift corners.
+function M:independent_lift()
+  return self.level ~= nil
+end
+
+-- Is the force allocation for a tilted hull on (features.attitude)?
+function M:alloc_on()
+  return self.cfg.features.attitude == true and self:independent_lift()
+end
+
+-- Move the attitude target toward the commanded pitch and roll (plus the
+-- automatic bank) at attitude.rate. Returns the sideways acceleration
+-- (m/s^2, to starboard) a banked turn wants, or nil when not banking.
+function M:attitude_step(s, dt, damaged)
+  local a, f = self.cfg.attitude, self.cfg.features
+  local bank_lat
+  self.auto_roll = 0
+  local in_turn = self.mode == "CRUISE" or (self.mode == "NAV" and self.nav.phase == "TRANSIT")
+  if f.bank and self:alloc_on() and in_turn and not damaged and self.tgt.roll == 0
+    and s.gs > self.cfg.bank.min_speed then
+    local b = self.cfg.bank
+    local lat = s.v_fwd * (self.hdg.r_cmd or 0) * math.pi / 180 - b.slip_gain * s.v_side
+    self.auto_roll = util.clamp(math.deg(math.atan(lat / self.cfg.gravity)), -b.max, b.max)
+    bank_lat = lat
+  end
+  if not self:alloc_on() then
+    self.att.pitch, self.att.roll = 0, 0
+    return nil
+  end
+  -- The target waits while the pushers' props are still spinning toward
+  -- what the last tilt asked of them: the lift leans faster than they follow.
+  -- It also stays within ATT_LEAD of the hull, so the levelling's integral
+  -- does not wind up behind a hull that cannot follow as fast.
+  local step = (self.alloc_lag or 0) > ALLOC_LAG and 0 or a.rate * dt
+  local function move(cur, want, actual)
+    local nxt = util.approach(cur, want, step)
+    if math.abs(nxt - actual) > ATT_LEAD and math.abs(nxt - actual) > math.abs(cur - actual) then return cur end
+    return nxt
+  end
+  self.att.pitch = move(self.att.pitch, self.tgt.pitch, s.pitch)
+  self.att.roll = move(self.att.roll, self.tgt.roll + self.auto_roll, s.roll)
+  return bank_lat
+end
+
+-- Alerts for a held attitude: not reached with the lift differential at
+-- its limit (a corner at 0 or at its cap), or the thrust and RCS unable to
+-- hold the position at this attitude.
+function M:attitude_watch(s, now, out)
+  if not (self:alloc_on() and M.FLYING[self.mode]) then
+    self.att_miss_since = nil
+    return
+  end
+  local err = math.max(math.abs(s.pitch - self.att.pitch), math.abs(s.roll - self.att.roll))
+  local limit = false
+  for _, id in ipairs(self.lay.groups.lift) do
+    local v = out[id]
+    if v and (v <= 0 or v >= self.lay.cap.lift - 1) then limit = true end
+  end
+  if err > 5 and limit then
+    self.att_miss_since = self.att_miss_since or now
+  else
+    self.att_miss_since = nil
+  end
+end
+
+-- Command a held attitude (deg). Returns ok, message.
+function M:set_attitude(pitch, roll)
+  if not self:independent_lift() then return false, "needs independent lift engines" end
+  if not self.cfg.features.attitude then return false, "attitude hold is off for this ship" end
+  if not M.FLYING[self.mode] then return false, "attitude needs HOVER, CRUISE or NAV" end
+  local m = self.cfg.attitude.max_tilt
+  if pitch ~= nil then
+    if not util.finite(pitch) or math.abs(pitch) > m then return false, "pitch must be within -" .. m .. ".." .. m end
+  end
+  if roll ~= nil then
+    if not util.finite(roll) or math.abs(roll) > m then return false, "roll must be within -" .. m .. ".." .. m end
+  end
+  if pitch ~= nil then self.tgt.pitch = pitch end
+  if roll ~= nil then self.tgt.roll = roll end
+  return true, string.format("attitude pitch %s roll %s", util.fmt(self.tgt.pitch), util.fmt(self.tgt.roll))
 end
 
 -- Lift corners out of four that are dead or gone (damage tolerance).
@@ -475,7 +643,8 @@ function M:damage_step(s, now)
     -- Recovered: relearn faster for a while, the trims from scratch.
     self.impact_active = false
     self.boost_until = now + c.impact_boost
-    if self.level then self.level:reset() end
+    -- The load may have moved: the corner scales learn it afresh.
+    if self.level then self.level:reset_scale() end
   end
   local boosting = self.boost_until ~= nil and now < self.boost_until
   self.alt.cal_boost = boosting and 2 or nil
@@ -547,6 +716,8 @@ function M:safe_out(s)
   if M.FLYING[self.mode] and s then
     local hover = util.round(util.clamp(self.alt:hover_rpm(s.rho), 0, self.lay.cap.lift))
     for _, id in ipairs(self.lay.groups.lift) do out[id] = hover end
+    -- Each corner's learned share of the load.
+    if self.level then self.level:apply(out) end
   end
   self:put_thrust(out, 0)
   for _, id in ipairs(RCS) do out[id] = 0 end
@@ -566,7 +737,7 @@ function M:step(s, now, dt, bank)
   -- would credit the group's force wrongly pauses.
   local lost = { lift = bank:group_lost("lift"), thrust = bank:group_lost("thrust"), rcs = bank:group_lost("rcs") }
   self.lost = lost
-  self.station.paused = lost.thrust or lost.rcs
+  self.station.paused = lost.thrust or lost.rcs or self:tilted()
   -- Damage tolerance (cfg.damage.reallocate): actuators found dead count as
   -- making no force, and those dead or gone (no peripheral) are flown around.
   local realloc = cfg.damage.reallocate
@@ -631,7 +802,10 @@ function M:step(s, now, dt, bank)
   -- Recovering from a hit or descending on too little lift (damage
   -- tolerance), nothing the hull does now says anything about the models.
   local damaged = realloc and (self.damage.impact_until ~= nil or self.sinking or self.spin_stop)
-  if (self.frozen_for or 0) > 0 or bank:overstressed(now) or damaged then
+  -- Held tilted (features.attitude), the props push along tilted axes: the
+  -- learners' level-frame models do not hold.
+  local held_tilt = self:tilted()
+  if (self.frozen_for or 0) > 0 or bank:overstressed(now) or damaged or held_tilt then
     self.alt.win, self.spd.win, self.hdg.win, self.motion.win, self.station.win = nil, nil, nil, nil, nil
   else
     if lost.lift then
@@ -728,7 +902,14 @@ function M:step(s, now, dt, bank)
     self.spd:reset(s.v_fwd)
     self.spd_sent = nil
   end
-  self:put_lift(out, self.alt:command(s, self.tgt.alt, dt, self:lift_cap()), s, dt)
+  -- Attitude target (held pitch and roll, banked turns), and whether the
+  -- forces are shared out over a tilted hull (ap/alloc.lua).
+  local bank_lat = self:attitude_step(s, dt, damaged)
+  local tilted = self:alloc_on()
+  -- With the hull tilted the props move into their own air along the
+  -- hull's up axis, not straight up.
+  local inflow = tilted and (s.vx * s.up.x + s.vy * s.up.y + s.vz * s.up.z) or nil
+  local L = self.alt:command(s, self.tgt.alt, dt, self:lift_cap(), inflow)
 
   local rcs_set = {}
   for _, id in ipairs(RCS) do rcs_set[id] = dead[id] and 0 or bank:applied(id) end
@@ -738,6 +919,15 @@ function M:step(s, now, dt, bank)
   local dens = self.spd:density(s)
   local auth = auth_sea * dens
   local pending = util.ssq(thr_applied) / (thr_cap * thr_cap) - thr_f
+  -- Tilted, the fore/aft and sideways loops see the props' forces as the
+  -- level frame gets them (lift leaning forward pushes forward too).
+  local f_now, sw_lvl, f_set, sw_set_lvl, thr_rpm = thr_f, sw_now, thr_f + pending, sw_set, thr_applied
+  if self:tilted() then
+    f_now, sw_lvl = self:level_equiv(s, lift_prop, thr_prop, sw_now, inflow)
+    f_set, sw_set_lvl = self:level_equiv(s, self.lift_now, thr_applied, sw_set, inflow)
+    pending = f_set - f_now
+    thr_rpm = util.ssqrt(util.clamp(f_set, -1, 1)) * thr_cap
+  end
   local T = 0
   local sway_force = nil
   -- One of two pushers dead: the other's thrust turns the hull (c_ty); the
@@ -750,11 +940,14 @@ function M:step(s, now, dt, bank)
   end
   self.pusher_out = pusher_out
   local c_ty = self.damage.ty.t[1]
+  -- The speed loop's pitch protection reads the nose dip from the held pitch.
+  local sp = s
+  if tilted then sp = setmetatable({ pitch = s.pitch - self.att.pitch }, { __index = s }) end
   if damaged then
     self.spd:reset(s.v_fwd)
     self.spd.phase = "OFF"
   elseif pt then
-    local f, sw = self.station:command(s, pt.x, pt.z, dt, now, self.spd.A, auth_sea, dens, thr_f, sw_now, pending, sw_set - sw_now)
+    local f, sw = self.station:command(s, pt.x, pt.z, dt, now, self.spd.A, auth_sea, dens, f_now, sw_lvl, pending, sw_set_lvl - sw_lvl)
     T = util.round(util.ssqrt(util.clamp(f, -1, 1)) * thr_cap)
     sway_force = sw
     self.spd.phase = "STATION"
@@ -774,11 +967,7 @@ function M:step(s, now, dt, bank)
     if pusher_out and math.abs(c_ty) >= 1e-6 then
       fmax = math.min(fmax, cfg.damage.rcs_share * self.hdg:authority() / math.abs(c_ty))
     end
-    T = self.spd:command(s, dt, thr_cap, thr_applied, pending, fmax)
-  end
-  self:put_thrust(out, T)
-  for _, id in ipairs(self.lay.groups.thrust) do
-    if gone[id] then out[id] = 0 end
+    T = self.spd:command(sp, dt, thr_cap, thr_rpm, pending, fmax)
   end
   local holding = self.mode == "HOVER" or (self.mode == "NAV" and self.nav.phase ~= "TRANSIT")
   local deadzone = holding and cfg.heading.hover_deadzone or cfg.heading.cruise_deadzone
@@ -790,10 +979,12 @@ function M:step(s, now, dt, bank)
     force = sway_force,
     pushing = not (self.motion.frame_ok or self.bow_learned) and math.abs(thr_f) >= cfg.frame.vote_force / 2,
   }
+  -- Banking: the tilted lift makes the sideways force, not the brake.
+  if bank_lat then sway = nil end
+  local u, sw
   if self.rcs_off then
     -- The Eureka helm steers: the RCS rests and the heading loop starts
     -- afresh when it is handed back.
-    for _, id in ipairs(RCS) do out[id] = 0 end
     self.hdg:reset()
     self.rcs_full_since = nil
   else
@@ -814,7 +1005,7 @@ function M:step(s, now, dt, bank)
         sway = nil
       end
     end
-    local u, sw = self.hdg:command(s, brg, dt, deadzone, sway, u_set - u_now)
+    u, sw = self.hdg:command(s, brg, dt, deadzone, sway, u_set - u_now)
     if not sway then sw = 0 end
     if pusher_out and not damaged then
       -- Feed forward the yaw the lone pusher makes.
@@ -827,9 +1018,49 @@ function M:step(s, now, dt, bank)
     else
       self.rcs_full_since = nil
     end
+  end
+
+  if tilted then
+    -- The accelerations the loops want, level frame -> hull frame, less
+    -- the push the models miss at this attitude (measured).
+    self:tilt_observe(s, now, f_now, sw_lvl, dens, auth)
+    local share = self.alt:lift_share(inflow, L < 0 and -1 or 1)
+    local kr = self.alt.k * s.rho * share
+    local a_full = self.spd.A * dens
+    local a_up = kr * util.ssq(L)
+    local a_fwd = a_full * util.ssq(T) / (thr_cap * thr_cap) - self.tilt_trim.f
+    local a_side = (bank_lat or auth * (sw or 0)) - self.tilt_trim.s
+    local a_lift, a_thrust, a_sway = alloc.split(s, a_up, a_fwd, a_side)
+    L = util.clamp(util.ssqrt(a_lift / kr), self.cfg.altitude.reverse_lift and -self:lift_cap() or 0, self:lift_cap())
+    local f = a_thrust / a_full
+    T = util.round(util.ssqrt(util.clamp(f, -1, 1)) * thr_cap)
+    local sw_hull = a_sway / auth
+    if u then sw = util.clamp(sw_hull, -(1 - math.abs(u)), 1 - math.abs(u)) end
+    -- Thrust or sideways force the hull frame cannot give: the position
+    -- cannot be held at this attitude.
+    if math.abs(f) > 1 or math.abs(sw_hull) > 1 - math.abs(u or 0) then
+      self.alloc_sat_since = self.alloc_sat_since or now
+    else
+      self.alloc_sat_since = nil
+    end
+    self.alloc_lag = math.max(math.abs(util.clamp(f, -1, 1) - thr_f) * a_full,
+      math.abs(util.clamp(sw_hull, -1, 1) - sw_now) * auth * SWAY_LAG_WEIGHT)
+  else
+    self.alloc_sat_since = nil
+    self.alloc_lag = 0
+  end
+  self:put_lift(out, L, s, dt)
+  self:put_thrust(out, T)
+  for _, id in ipairs(self.lay.groups.thrust) do
+    if gone[id] then out[id] = 0 end
+  end
+  if self.rcs_off then
+    for _, id in ipairs(RCS) do out[id] = 0 end
+  else
     local rcs = heading.mix(u, sw, self.caps, cfg.actuator.rcs_min_rpm, gone)
     for _, id in ipairs(RCS) do out[id] = rcs[id] end
   end
+  self:attitude_watch(s, now, out)
 
   if self.spd.saturated ~= 0 and self.spd.phase ~= "HOLD" then
     self.accel_limited_since = self.accel_limited_since or now
@@ -909,6 +1140,7 @@ function M:saved()
     bow = (self.bow_learned or self.motion.frame_ok) and { x = f.x, y = f.y, z = f.z } or nil,
     rcs_map = self.rcs_map,
     station = self.station:saved(),
+    lift_scale = self.level and util.copy(self.level.scale) or nil,
   }
 end
 

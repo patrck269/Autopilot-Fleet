@@ -137,7 +137,8 @@ function M:impact(s, now, ap)
       hit, mass_from = "MASS CHANGE", p.mass
     end
   end
-  local tilt = math.max(math.abs(s.pitch - (ap.tgt.pitch or 0)), math.abs(s.roll - (ap.tgt.roll or 0)))
+  local att = ap.att or {}
+  local tilt = math.max(math.abs(s.pitch - (att.pitch or 0)), math.abs(s.roll - (att.roll or 0)))
   if flying and not hit and tilt >= c.impact_tilt and not self.impact_until then hit = "TILT" end
   if hit then
     if not self.impact_until then
@@ -172,7 +173,8 @@ end
 function M:lift_corner(s, now, ap, bank)
   local c = self.c
   local hover = ap.alt:hover_rpm(s.rho)
-  local e_p, e_r = s.pitch - (ap.tgt.pitch or 0), s.roll - (ap.tgt.roll or 0)
+  local att = ap.att or {}
+  local e_p, e_r = s.pitch - (att.pitch or 0), s.roll - (att.roll or 0)
   local low
   if bank:effective("lift", now) > 0.5 * hover and math.abs(e_p) + math.abs(e_r) >= c.tilt_deg then
     if math.abs(e_p) >= 1 and math.abs(e_r) >= 1 then
@@ -386,7 +388,9 @@ function M:observe(s, now, dt, bank, ap)
     return
   end
   if #self.lay.groups.lift == 4 then
-    if ap.motion.frame_ok or ap.bow_learned then self:lift_corner(s, now, ap, bank) end
+    -- Held tilted the hull may lag its target: the corners are judged level.
+    local tilted = ap.tilted and ap:tilted()
+    if (ap.motion.frame_ok or ap.bow_learned) and not tilted then self:lift_corner(s, now, ap, bank) else self.low = nil end
   else
     self:single_lift(s, now, ap, bank)
   end

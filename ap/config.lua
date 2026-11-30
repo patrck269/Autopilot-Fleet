@@ -154,6 +154,9 @@ function M.build(profile, role, lenient)
   cfg.monitor_min_blocks = copy(profile.monitor_min_blocks)
   cfg.actuator.downstream = copy(profile.downstream or {})
   cfg.damage = merge(cfg.damage or {}, profile.damage or {})
+  cfg.features = merge(cfg.features or {}, profile.features or {})
+  cfg.flares = copy(profile.flares or {})
+  cfg.pods = copy(profile.pods or {})
 
   if role == nil then
     local id = computer_id()

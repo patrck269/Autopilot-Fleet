@@ -16,11 +16,13 @@ return {
     reverse_lift = false, -- the lift props are pullers: never written below 0
   },
 
-  -- Four-corner levelling: the lift corners are trimmed apart to hold pitch
-  -- and roll at 0. Gains are fractions of the collective lift RPM per degree
-  -- (kp), per deg/s (kd) and per degree-second (ki, the trim for an
-  -- off-centre load, limited to trim_max).
-  level = { kp = 0.0087, kd = 0.0052, ki = 0.0017, trim_max = 0.3 },
+  -- Four-corner levelling: the lift corners are spread apart to hold the
+  -- attitude target. Gains are fractions of the collective lift RPM per
+  -- degree (kp) and per deg/s (kd); ki is how fast (per degree-second) each
+  -- corner's own scale learns an off-centre load, within scale_min..scale_max.
+  -- ki_att: integral (per degree-second) that holds a commanded tilt against
+  -- the hull's own stability (the scales do not learn while tilted).
+  level = { kp = 0.0087, kd = 0.0052, ki = 0.0017, scale_min = 0.5, scale_max = 1.5, ki_att = 0.004 },
 
   speed = {
     ramp_time = 14,       -- reference reaches the new target in this many s (requirement: within 15 s)

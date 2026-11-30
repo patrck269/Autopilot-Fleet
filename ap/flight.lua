@@ -155,7 +155,9 @@ function M.run(cfg, opts)
         impact = ap.damage.impact_until ~= nil, reallocate = cfg.damage.reallocate,
       },
       eng = cfg.gauges and gauges or nil,
-      level = ap.level and { pitch = ap.level.trim_pitch, roll = ap.level.trim_roll } or nil,
+      level = ap.level and { scale = ap.level.scale } or nil,
+      att = { pitch = ap.att.pitch, roll = ap.att.roll, tgt_pitch = ap.tgt.pitch, tgt_roll = ap.tgt.roll,
+        auto_roll = ap.auto_roll, on = ap:alloc_on() },
       bays = bay and bay:status(now, s.y) or nil,
       ship_name = cfg.ship,
       draft = cfg.draft,
@@ -270,7 +272,13 @@ function M.run(cfg, opts)
       return math.abs(a - b) > tol * math.max(math.abs(b), 1e-9)
     end
     local st, st0 = cur.station or {}, last_saved.station or {}
-    if moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
+    -- A lift corner scale that moved by 0.01 or more.
+    local scale_moved = false
+    local ls, ls0 = cur.lift_scale or {}, last_saved.lift_scale or {}
+    for id, v in pairs(ls) do
+      if ls0[id] == nil or math.abs(v - ls0[id]) >= 0.01 then scale_moved = true end
+    end
+    if scale_moved or moved(cur.k, last_saved.k, 0.005) or moved(cur.A, last_saved.A, 0.01)
       or moved(cur.yaw_b, last_saved.yaw_b, 0.05) or cur.rcs_cap ~= last_saved.rcs_cap
       or cur.thrust_cap ~= last_saved.thrust_cap
       or moved(st.f, st0.f, 0.05) or moved(st.s, st0.s, 0.05)

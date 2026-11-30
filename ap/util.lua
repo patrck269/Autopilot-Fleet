@@ -120,6 +120,13 @@ function M.fmt(v, decimals, width)
   return s
 end
 
+-- Shallow copy of a flat table.
+function M.copy(t)
+  local out = {}
+  for k, v in pairs(t) do out[k] = v end
+  return out
+end
+
 -- Compass value as three digits, 000-359 ("---" when unknown).
 function M.compass(v)
   if not M.finite(v) then return "---" end

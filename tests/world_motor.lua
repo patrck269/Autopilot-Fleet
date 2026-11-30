@@ -49,6 +49,10 @@ W.DEFAULTS = {
   -- 1 m/s, 1 / (1 + vy / 10) at every RPM from 1270 to 3000 (2026-11-28).
   lift_inflow = 0,      -- m/s; > 0 scales lift by 1 / (1 + vy / lift_inflow)
   pusher_arm = 0,       -- deg/s^2 of yaw per m/s^2 of (port - starboard) / 2 pusher thrust
+  -- true: the lift pushes along the hull's up axis, the pushers along its
+  -- bow and the RCS sideways along its starboard axis (a tilted hull's
+  -- forces tilt with it). false: lift straight up, the rest horizontal.
+  tilt_physics = false,
 }
 
 local LIFT = { "lift_bow_port", "lift_bow_stbd", "lift_stern_port", "lift_stern_stbd" }
@@ -80,6 +84,14 @@ end
 function W.quat(psi, theta, phi)
   local yaw_pitch = qmul(axis_angle(0, 1, 0, (90 - psi) * RAD), axis_angle(0, 0, 1, theta * RAD))
   return qmul(yaw_pitch, axis_angle(1, 0, 0, (phi or 0) * RAD))
+end
+
+-- Rotate vector v by quaternion q (v' = q v q*).
+function W.rotate(q, v)
+  local qv = { w = 0, x = v.x, y = v.y, z = v.z }
+  local qc = { w = q.w, x = -q.x, y = -q.y, z = -q.z }
+  local r = qmul(qmul(q, qv), qc)
+  return { x = r.x, y = r.y, z = r.z }
 end
 
 function W.rho(y)
@@ -185,6 +197,13 @@ function W.new(motors, opts, gravity)
       return { v = { x = q.x, y = q.y, z = q.z }, a = q.w }
     end,
     getAngularVelocity = function() return { x = 0, y = -w.r * RAD, z = 0 } end,
+    -- Shipyard coordinates: the hull's local axes (bow +X, up +Y, starboard
+    -- +Z) around the centre of mass at shipyard (0, 0, 0).
+    getShipyardPosition = function() return { x = 0, y = 0, z = 0 } end,
+    transformPositionToWorld = function(pos)
+      local d = W.rotate(W.quat(w.psi, w.theta, w.phi), { x = pos.x, y = pos.y, z = pos.z })
+      return { x = w.x + d.x, y = w.y + d.y, z = w.z + d.z }
+    end,
     getMass = function() return 50000 * w.mass end,
   }
   w.aero = { getAirDensity = function(y) return W.rho(y or w.y) end }
@@ -256,9 +275,24 @@ function W.new(motors, opts, gravity)
     local as = a_side - p.side_drag * vs
     local gx = p.push_x + (p.gust > 0 and (math.random() * 2 - 1) * p.gust or 0)
     local gz = p.push_z + (p.gust > 0 and (math.random() * 2 - 1) * p.gust or 0)
-    w.vx = w.vx + (af * fx + as * rx + gx) * dt
-    w.vz = w.vz + (af * fz + as * rz + gz) * dt
-    w.vy = w.vy + a_lift * dt
+    if p.tilt_physics then
+      -- Prop forces along the hull's own axes; drag stays on the level
+      -- bow and beam directions.
+      local q = W.quat(w.psi, w.theta, w.phi)
+      local U = W.rotate(q, { x = 0, y = 1, z = 0 })
+      local Fw = W.rotate(q, { x = 1, y = 0, z = 0 })
+      local Rw = W.rotate(q, { x = 0, y = 0, z = 1 })
+      local lift = a_lift + gravity
+      local dragf = -p.drag1 * vf - p.drag2 * vf * math.abs(vf)
+      local drags = -p.side_drag * vs
+      w.vx = w.vx + (lift * U.x + a_thr * Fw.x + a_side * Rw.x + dragf * fx + drags * rx + gx) * dt
+      w.vz = w.vz + (lift * U.z + a_thr * Fw.z + a_side * Rw.z + dragf * fz + drags * rz + gz) * dt
+      w.vy = w.vy + (lift * U.y + a_thr * Fw.y + a_side * Rw.y - gravity) * dt
+    else
+      w.vx = w.vx + (af * fx + as * rx + gx) * dt
+      w.vz = w.vz + (af * fz + as * rz + gz) * dt
+      w.vy = w.vy + a_lift * dt
+    end
     w.x = w.x + w.vx * dt
     w.z = w.z + w.vz * dt
     w.y = w.y + w.vy * dt

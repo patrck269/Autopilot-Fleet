@@ -9,6 +9,7 @@ local SHIP_FILE = "/ap_ship.lua"
 local ROLE_FILE = "/ap_role"
 local FILES = {
   "startup.lua",
+  "ap/alloc.lua",
   "ap/altitude.lua",
   "ap/autopilot.lua",
   "ap/bank.lua",

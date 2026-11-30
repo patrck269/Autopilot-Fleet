@@ -220,6 +220,23 @@ return {
     sizes = { 1, 3, 5, 10, "all" },
   },
 
+  -- Ship abilities switched on per ship in the profile (features = { ... }).
+  -- Both need four independent lift corners.
+  --   attitude: hold a commanded pitch and roll ('pitch', 'roll', 'level'),
+  --             with the forces shared out over the tilted hull (ap/alloc.lua)
+  --   bank:     bank into turns in CRUISE and NAV transit (needs attitude)
+  features = { attitude = false, bank = false },
+
+  -- Held attitude: largest commanded tilt (deg), how fast the target moves
+  -- (deg/s), and the error (deg) counted as reached.
+  attitude = { max_tilt = 60, rate = 10, settle = 1 },
+
+  -- Banked turns: above min_speed (m/s) the hull rolls into the turn by up
+  -- to max deg; slip_gain (m/s^2 per m/s) also banks against sideslip
+  -- (0.3 left 4.4 m/s of sideslip in a 90 deg turn at 25 m/s in the model;
+  -- 0.5 holds it under 3).
+  bank = { min_speed = 10, max = 25, slip_gain = 0.5 },
+
   -- Damage tolerance (see ap/damage.lua). The ship profile's damage table
   -- is merged over this one. Detection always runs; reallocate switches on
   -- flying around what is found (driving the actuators differently).

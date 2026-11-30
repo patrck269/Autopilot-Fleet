@@ -490,9 +490,13 @@ do
   sim.cmd("mode", "HOVER")
   local m = watch()
   sim.run(60, m.hook)
+  local sc = sim.ap.level.scale
   check(math.abs(sim.s.pitch) < 1 and math.abs(sim.s.roll) < 1, "pitch and roll within 1 deg after 60 s",
-    string.format("pitch %.2f roll %.2f, trim P %.3f R %.3f", sim.s.pitch, sim.s.roll,
-      sim.ap.level.trim_pitch, sim.ap.level.trim_roll))
+    string.format("pitch %.2f roll %.2f, scale BP %.3f BS %.3f SP %.3f SS %.3f", sim.s.pitch, sim.s.roll,
+      sc.lift_bow_port, sc.lift_bow_stbd, sc.lift_stern_port, sc.lift_stern_stbd))
+  -- Nose up and port down: the stern port corner carries the load.
+  check(sc.lift_stern_port > 1 and sc.lift_stern_port > sc.lift_bow_stbd, "the low corner's scale grew",
+    string.format("SP %.3f BS %.3f", sc.lift_stern_port, sc.lift_bow_stbd))
   check(m.max_y - 150 < ALT_TOL and 150 - m.min_y < ALT_TOL, "altitude held within " .. ALT_TOL,
     string.format("min %.2f max %.2f", m.min_y, m.max_y))
 end
@@ -1095,9 +1099,13 @@ do
   local out = sim.ap:safe_out(sim.s)
   local hover = util.round(sim.ap.alt:hover_rpm(sim.s.rho))
   local lift_ok, rest = true, out.thrust_port == 0 and out.thrust_stbd == 0
-  for _, id in ipairs(layout.of(CFG).groups.lift) do lift_ok = lift_ok and out[id] == hover end
+  -- Each corner at the hover RPM times its learned lift scale.
+  for _, id in ipairs(layout.of(CFG).groups.lift) do
+    lift_ok = lift_ok and math.abs(out[id] - hover * sim.ap.level.scale[id]) < 1e-6
+  end
   for _, id in ipairs(layout.of(CFG).groups.rcs) do rest = rest and out[id] == 0 end
-  check(lift_ok, "HOVER: the four lift corners at the hover RPM", hover .. " RPM, bow port " .. tostring(out.lift_bow_port))
+  check(lift_ok, "HOVER: the four lift corners at the hover RPM (times their scale)",
+    hover .. " RPM, bow port " .. tostring(out.lift_bow_port))
   check(rest, "HOVER: pushers and RCS at 0")
   sim.cmd("mode", "STBY")
   out = sim.ap:safe_out(sim.s)

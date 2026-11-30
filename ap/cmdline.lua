@@ -27,6 +27,9 @@ M.HELP = {
   "route go|clear|list  fly / empty / show the route",
   "rec on|off  flight recorder (/ap_rec.csv)",
   "damage [clear]  dead thrusters; clear forgets",
+  "pitch <deg>  hold a nose angle (- = down)",
+  "roll <deg>   hold a bank (+ = starboard down)",
+  "level       back to level",
   "dock fwd|aft|port|stbd|up|down N, turn N, here",
 }
 
@@ -73,6 +76,15 @@ function M.parse(line)
   if head == "help" or head == "?" then return "help", tonumber(words[2]) end
   if MODES[head] then return { c = "mode", v = MODES[head] } end
   if head == "sync" or head == "recal" then return { c = head } end
+  if head == "level" then
+    if words[2] ~= nil then return nil, "level" end
+    return { c = "level" }
+  end
+  if head == "pitch" or head == "roll" then
+    local v = tonumber(words[2])
+    if v == nil or words[3] ~= nil then return nil, head .. " <deg>" end
+    return { c = head, v = v }
+  end
   if head == "damage" then
     if words[2] == nil then return { c = "damage" } end
     if words[2] == "clear" and words[3] == nil then return { c = "damage_clear" } end

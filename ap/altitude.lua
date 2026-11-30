@@ -179,7 +179,9 @@ end
 -- The lift is always closed-loop, HOLD included: holding a fixed RPM left a
 -- 0.5-1 % force error (integer RPM, write deadband) that drifted the hull
 -- out and back in a limit cycle. The actuator deadband thins the writes.
-function M:command(s, target, dt, cap)
+-- inflow: speed (m/s) along the hull's up axis when the hull is held tilted
+-- (the props move into their own air along it), else nil (vertical speed).
+function M:command(s, target, dt, cap, inflow)
   local a = self.a
   local err = target - s.y
   local dist = math.abs(err)
@@ -203,7 +205,8 @@ function M:command(s, target, dt, cap)
   -- not v_cmd itself, which on the ground or starting a climb is still far off.
   local v_ff = 0
   if not self.grounded then
-    v_ff = util.clamp(s.vy + accel * a.loss_lead, math.min(s.vy, v_cmd), math.max(s.vy, v_cmd))
+    local v0 = inflow or s.vy
+    v_ff = util.clamp(v0 + accel * a.loss_lead, math.min(v0, v_cmd), math.max(v0, v_cmd))
   end
   local rpm = self:rpm_for(accel, s.rho, v_ff)
   if rpm < 0 and not reverse_ok then rpm = 0 end

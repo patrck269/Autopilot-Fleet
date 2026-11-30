@@ -165,6 +165,29 @@ local function walk_answer(from, to)
   end
   return "?"
 end
+-- Answers given in turn to a question asked more than once.
+local function queue(list)
+  local i = 0
+  return function()
+    i = i + 1
+    return list[i] or "?"
+  end
+end
+-- The first flare answer reuses a slot relay: it must be refused with the
+-- reason and asked again.
+local flare_refusal
+local flare_answers = queue({ "redstone_relay_13", "redstone_relay_50" })
+local function flare_answer(y, cy)
+  local a = flare_answers()
+  if a == "redstone_relay_50" then
+    for k = cy - 1, math.max(1, cy - 3), -1 do
+      if tline(k):find("redstone_relay_13 is already used", 1, true) then flare_refusal = tline(k) end
+    end
+  end
+  return a
+end
+-- Patterns are matched against the trimmed screen text, so no trailing
+-- spaces; the more specific of two overlapping patterns comes first.
 local ANSWERS = {
   { "on the ground", "y" },
   { "Driver (motor/rsc)", "motor" },
@@ -174,11 +197,26 @@ local ANSWERS = {
   { "which prop turned", walk_answer },
   { "Cap RPM", "" },
   { "Use engine gauges", "n" },
+  { "Bomb bays (0-4):", "1" },
+  { "Name:", queue({ "MAIN", "L" }) },
+  { "Door relays (names, comma separated; empty = none):", "redstone_relay_59" },
+  { "Signal that opens redstone_relay_59 (on/off):", "off" },
+  { "Rows along the hull:", "2" },
+  { "Columns across:", "2" },
+  { "Relays for row 1 col 1 (comma separated; empty = no bomb here):", "redstone_relay_13" },
+  { "Relays for row", "same+1" },
+  { "Nuclear slots (r,c r,c ...; empty = none):", "2,2" },
+  { "Origin X Y Z of row 1 col 1 (F3 Targeted Block; empty = skip):", "10 64 -3" },
+  { "Flare relays (comma separated; empty = none):", flare_answer },
+  { "Rocket pods (0-8):", "1" },
+  { "Relay:", "redstone_relay_51" },
+  { "Yaw (deg to starboard of the bow):", "0" },
+  { "Pitch (deg above the deck):", "0" },
 }
 local asked, unknown = 0, nil
 local function stub_read()
   asked = asked + 1
-  if asked > 60 then error("the wizard asked more than 60 questions", 0) end
+  if asked > 80 then error("the wizard asked more than 80 questions", 0) end
   local _, cy = twin.getCursorPos()
   local text = ""
   for y = cy, 1, -1 do
@@ -231,7 +269,37 @@ local function setup_part()
   check(right, "every flight control has its device and default cap")
   check(cfg.actuators.lift_bow_port.label == "E7 LIFT BOW PORT" and cfg.actuators.thrust_stbd.label == "S9 PUSH STBD"
     and cfg.actuators.stern_stbd.label == "R0 STRN STBD", "labels in the usual style")
-  check(#cfg.bays == 0 and cfg.gauges == nil, "no bomb bay, no gauges")
+  check(cfg.gauges == nil, "no gauges")
+  check(flare_refusal ~= nil, "a relay used twice is refused with the reason and asked again")
+
+  -- Weapons, as written in the profile.
+  local p = dofile("/ap_ship.lua")
+  local bay = p.bays and p.bays[1]
+  check(type(p.bays) == "table" and #p.bays == 1 and bay.name == "MAIN", "one bomb bay MAIN")
+  if bay then
+    local d = bay.doors and bay.doors[1]
+    check(#bay.doors == 1 and d.relay == "redstone_relay_59" and d.open_signal == false,
+      "one door relay, opened by signal off")
+    local want = {
+      { "redstone_relay_13", 0, 0 }, { "redstone_relay_14", 1, 0 },
+      { "redstone_relay_15", 0, 1 }, { "redstone_relay_16", 1, 1, "nuke" },
+    }
+    local slots_ok = #bay.slots == 4
+    for i, s in ipairs(want) do
+      local got = bay.slots[i]
+      if not (got and #got.relays == 1 and got.relays[1] == s[1] and got.x == s[2] and got.y == s[3]
+        and got.kind == s[4]) then slots_ok = false end
+    end
+    check(slots_ok, "four slots in row-major order from 'same+1', the last one nuclear",
+      textutils.serialize(bay.slots, { compact = true }))
+    local o = bay.origin
+    check(o and o.x == 10 and o.y == 64 and o.z == -3, "bay origin 10 64 -3")
+  end
+  check(type(p.flares) == "table" and #p.flares == 1 and p.flares[1] == "redstone_relay_50", "one flare relay")
+  local pod = p.pods and p.pods[1]
+  check(type(p.pods) == "table" and #p.pods == 1 and pod.name == "L" and pod.relay == "redstone_relay_51"
+    and pod.yaw == 0 and pod.pitch == 0, "one rocket pod L")
+  check(#cfg.bays == 1 and #cfg.flares == 1 and #cfg.pods == 1, "config carries the bay, flare and pod")
   return true
 end
 

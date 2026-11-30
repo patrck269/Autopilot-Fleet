@@ -49,6 +49,7 @@ function M.of(cfg)
     group_of = {},
     cap = { lift = acts[lift[1]].cap, rcs = acts.bow_port.cap, thrust = acts[thrust[1]].cap },
     short = {},
+    independent_lift = #lift == 4, -- held attitude, banked turns and rocket attacks need it
   }
   for group, ids in pairs(lay.groups) do
     for _, id in ipairs(ids) do lay.group_of[id] = group end

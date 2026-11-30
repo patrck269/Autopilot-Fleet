@@ -1,9 +1,10 @@
 -- New-ship wizard: /ap/setup.lua <ship name>
 -- Run by install.lua for a ship that is not in the fleet yet. It finds the
 -- flight controls by turning each motor (or rotation speed controller) at
--- 15 RPM and asking which prop turned, asks the caps and the role of this
--- computer, and writes a draft profile /ap_ship.lua. The draft is adopted
--- into the repo on the host with: fleet.py adopt <name>
+-- 15 RPM and asking which prop turned, asks the caps, the role of this
+-- computer and the weapons (bomb bays, flares, rocket pods, all by typed
+-- relay names), and writes a draft profile /ap_ship.lua. The draft is
+-- adopted into the repo on the host with: fleet.py adopt <name>
 --
 -- The pieces take an io table ({ read, write, print }) and the peripheral
 -- API, so the desktop tests can drive them; require("ap.setup") returns
@@ -229,6 +230,182 @@ function M.downstream(io, driver)
   return nil
 end
 
+------------------------------------------------------------------ weapons
+-- Every weapon relay is typed by name; it must be a redstone_relay
+-- peripheral and may be used once in the whole ship (door, slot, flare or
+-- pod). relays: { [name] = true } of the scanned relays; used: the names
+-- taken so far (filled in as answers are accepted).
+
+local function split_names(a)
+  local list = {}
+  for part in a:gmatch("[^,]+") do
+    local n = trim(part)
+    if n ~= "" then list[#list + 1] = n end
+  end
+  return list
+end
+
+-- Check a list of relay names; nil and the reason when one is unusable.
+local function check_relays(list, relays, used)
+  local here = {}
+  for _, n in ipairs(list) do
+    if not relays[n] then return nil, n .. " is not a redstone relay on this computer" end
+    if used[n] or here[n] then return nil, n .. " is already used" end
+    here[n] = true
+  end
+  return list
+end
+
+local function take(list, used)
+  for _, n in ipairs(list) do used[n] = true end
+  return list
+end
+
+-- Ask for a comma separated relay list (empty allowed); re-asks with the
+-- reason until every name is usable. parse(a) may turn the answer into the
+-- list first (nil, reason to re-ask).
+local function ask_relays(io, prompt, relays, used, parse)
+  local list = M.ask(io, prompt, function(a)
+    local names, why = (parse or split_names)(a)
+    if names then names, why = check_relays(names, relays, used) end
+    if not names then io.print("  " .. why) end
+    return names
+  end)
+  return take(list, used)
+end
+
+local function whole(lo, hi)
+  return function(a)
+    local n = tonumber(a)
+    if n and n == math.floor(n) and n >= lo and n <= hi then return n end
+    return nil
+  end
+end
+
+local function number_in(lo, hi)
+  return function(a)
+    local n = tonumber(a)
+    if n and n == n and n >= lo and n <= hi then return n end
+    return nil
+  end
+end
+
+-- "same+N": the last slot's relays with every trailing number increased by N.
+function M.same_plus(answer, previous)
+  local n = answer:lower():match("^same%s*%+%s*(%d+)$")
+  if not n then return nil end
+  if not previous or #previous == 0 then return nil, "there are no relays before this slot to repeat" end
+  local out = {}
+  for _, name in ipairs(previous) do
+    local head, num = name:match("^(.-)(%d+)$")
+    if not num then return nil, name .. " has no number to increase" end
+    out[#out + 1] = head .. tostring(tonumber(num) + tonumber(n))
+  end
+  return out
+end
+
+-- "r,c r,c ..." -> { [r .. "," .. c] = true }, or nil and the reason.
+local function parse_cells(a, rows, cols, filled)
+  local cells = {}
+  for r, c in a:gmatch("(%-?%d+)%s*,%s*(%-?%d+)") do
+    r, c = tonumber(r), tonumber(c)
+    if r < 1 or r > rows or c < 1 or c > cols then
+      return nil, string.format("%d,%d is outside the %d x %d bay", r, c, rows, cols)
+    end
+    if not filled[r .. "," .. c] then return nil, string.format("row %d col %d has no bomb", r, c) end
+    cells[r .. "," .. c] = true
+  end
+  local rest = a:gsub("%-?%d+%s*,%s*%-?%d+", ""):gsub("%s", "")
+  if rest ~= "" then return nil, "write the slots as row,col pairs separated by spaces" end
+  return cells
+end
+
+-- One bomb bay. last: { previous slot answer } shared by every bay.
+local function ask_bay(io, i, relays, used, names, last)
+  io.print("Bomb bay " .. i .. ":")
+  local bay = {}
+  bay.name = M.ask(io, "Name: ", function(a)
+    if a == "" then return nil end
+    if names[a:upper()] then io.print("  a bay is already called " .. a); return nil end
+    return a
+  end)
+  names[bay.name:upper()] = true
+  bay.doors = {}
+  for _, relay in ipairs(ask_relays(io, "Door relays (names, comma separated; empty = none): ", relays, used)) do
+    local on = M.ask(io, "Signal that opens " .. relay .. " (on/off): ", function(a)
+      a = a:lower()
+      if a == "on" then return true end
+      if a == "off" then return false end
+      return nil
+    end)
+    bay.doors[#bay.doors + 1] = { relay = relay, open_signal = on }
+  end
+  local rows = M.ask(io, "Rows along the hull: ", whole(1, 64))
+  local cols = M.ask(io, "Columns across: ", whole(1, 64))
+  local slots, filled = {}, {}
+  for r = 1, rows do
+    for c = 1, cols do
+      local prompt = string.format("Relays for row %d col %d (comma separated; empty = no bomb here): ", r, c)
+      local list = ask_relays(io, prompt, relays, used, function(a)
+        local same, why = M.same_plus(a, last.list)
+        if same or why then return same, why end
+        return split_names(a)
+      end)
+      if #list > 0 then
+        last.list = list
+        local slot = { relays = list, x = c - 1, y = r - 1 }
+        slots[#slots + 1] = slot
+        filled[r .. "," .. c] = slot
+      end
+    end
+  end
+  bay.slots = slots
+  local nukes = M.ask(io, "Nuclear slots (r,c r,c ...; empty = none): ", function(a)
+    local cells, why = parse_cells(a, rows, cols, filled)
+    if not cells then io.print("  " .. why) end
+    return cells
+  end)
+  for key in pairs(nukes) do filled[key].kind = "nuke" end
+  bay.origin = M.ask(io, "Origin X Y Z of row 1 col 1 (F3 Targeted Block; empty = skip): ", function(a)
+    if a == "" then return false end
+    local x, y, z = a:match("^(%-?%d+)[%s,]+(%-?%d+)[%s,]+(%-?%d+)$")
+    if not x then io.print("  three whole numbers, e.g. 10 64 -3"); return nil end
+    return { x = tonumber(x), y = tonumber(y), z = tonumber(z) }
+  end) or nil
+  return bay
+end
+
+-- Bays, flares and rocket pods: bays, flares, pods (lists, maybe empty).
+function M.weapons(io, found)
+  local relays, used = {}, {}
+  for _, n in ipairs(found.redstone_relay) do relays[n] = true end
+  local bays, names, last = {}, {}, {}
+  for i = 1, M.ask(io, "Bomb bays (0-4): ", whole(0, 4)) do
+    bays[i] = ask_bay(io, i, relays, used, names, last)
+  end
+  local flares = ask_relays(io, "Flare relays (comma separated; empty = none): ", relays, used)
+  local pods, pod_names = {}, {}
+  for i = 1, M.ask(io, "Rocket pods (0-8): ", whole(0, 8)) do
+    io.print("Rocket pod " .. i .. ":")
+    local pod = {}
+    pod.name = M.ask(io, "Name: ", function(a)
+      if a == "" then return nil end
+      if pod_names[a] then io.print("  a pod is already called " .. a); return nil end
+      return a
+    end)
+    pod_names[pod.name] = true
+    pod.relay = ask_relays(io, "Relay: ", relays, used, function(a)
+      local list = split_names(a)
+      if #list ~= 1 then return nil, "one relay name" end
+      return list
+    end)[1]
+    pod.yaw = M.ask(io, "Yaw (deg to starboard of the bow): ", number_in(-180, 180))
+    pod.pitch = M.ask(io, "Pitch (deg above the deck): ", number_in(-90, 90))
+    pods[i] = pod
+  end
+  return bays, flares, pods
+end
+
 -- The ids in profile order: lift, RCS, thrust.
 local ORDER = { "lift", "lift_bow_port", "lift_bow_stbd", "lift_stern_port", "lift_stern_stbd",
   "bow_port", "bow_stbd", "stern_port", "stern_stbd", "thrust", "thrust_port", "thrust_stbd" }
@@ -275,7 +452,33 @@ function M.render(p)
   end
   add("  monitors = {},")
   add("  monitor_min_blocks = nil,")
-  add("  bays = {},")
+  add("  bays = {")
+  for _, bay in ipairs(p.bays) do
+    add("    {")
+    add(string.format("      name = %q,", bay.name))
+    local doors = {}
+    for _, d in ipairs(bay.doors) do
+      doors[#doors + 1] = string.format("{ relay = %q, open_signal = %s }", d.relay, tostring(d.open_signal))
+    end
+    add("      doors = " .. (#doors > 0 and ("{ " .. table.concat(doors, ", ") .. " }") or "{}") .. ",")
+    add("      slots = {")
+    for _, s in ipairs(bay.slots) do
+      add(string.format("        { relays = %s, x = %d, y = %d%s },", names_list(s.relays), s.x, s.y,
+        s.kind and string.format(", kind = %q", s.kind) or ""))
+    end
+    add("      },")
+    if bay.origin then
+      add(string.format("      origin = { x = %d, y = %d, z = %d },", bay.origin.x, bay.origin.y, bay.origin.z))
+    end
+    add("    },")
+  end
+  add("  },")
+  add("  flares = " .. (#p.flares > 0 and names_list(p.flares) or "{}") .. ",")
+  add("  pods = {")
+  for _, pod in ipairs(p.pods) do
+    add(string.format("    { name = %q, relay = %q, yaw = %.15g, pitch = %.15g },", pod.name, pod.relay, pod.yaw, pod.pitch))
+  end
+  add("  },")
   add("  damage = { reallocate = false },")
   add("  tuning = {},")
   add("}")
@@ -301,6 +504,9 @@ function M.run(io, per, name, computer_id)
   for id, dev in pairs(assigned) do
     actuators[id] = { name = dev, cap = caps[GROUP[id]], sign = 1, label = M.label(driver, id, dev) }
   end
+  local gauges = M.gauges(io, driver, found)
+  local downstream = M.downstream(io, driver)
+  local bays, flares, pods = M.weapons(io, found)
   return {
     name = name,
     draft = true,
@@ -308,10 +514,12 @@ function M.run(io, per, name, computer_id)
     preset = M.DRIVERS[driver].preset,
     driver = driver,
     actuators = actuators,
-    gauges = M.gauges(io, driver, found),
-    downstream = M.downstream(io, driver),
+    gauges = gauges,
+    downstream = downstream,
     monitors = {},
-    bays = {},
+    bays = bays,
+    flares = flares,
+    pods = pods,
     damage = { reallocate = false },
     tuning = {},
   }
@@ -353,4 +561,3 @@ if not built or type(cfg) ~= "table" or cfg.ship ~= name then
 end
 print("Wrote " .. ship_file .. " (draft).")
 print("Run on the host: fleet.py adopt " .. name)
-print("Bomb bays are added by editing the profile after adopting.")

@@ -210,6 +210,11 @@ M.AP = {
     row("SPD", fmt(st.tgt.spd, 0, 5), "FWD " .. fmt(s.v_fwd, 1), st.spd.phase,
       st.spd.phase == "PITCH" and colors.red or colors.lightGray)
     row("REF", nil, fmt(st.spd.v_ref, 1) .. " m/s", "GS " .. fmt(s.gs, 1))
+    if st.att and st.att.on then
+      row("PIT", fmt(st.att.tgt_pitch, 0, 5), "P " .. fmt(s.pitch, 1))
+      row("ROL", fmt(st.att.tgt_roll, 0, 5), "R " .. fmt(s.roll, 1),
+        st.att.auto_roll ~= 0 and ("BANK " .. fmt(st.att.auto_roll, 0)) or nil)
+    end
     y = y + 1
     local hover = "Hover " .. fmt(st.alt.hover_now, 0) .. " RPM here, " .. fmt(st.alt.hover_tgt, 0) .. " at target"
     for _, part in ipairs(wrap(hover, a.w)) do
@@ -654,7 +659,9 @@ M.CAL = {
       { "Lift constant k", "Lift k", al.k and string.format("%.4g", al.k) or "---" },
       { "Alt integral", "Alt integ", fmt(al.integ, 2) .. " m/s2" },
       { "Ship mass", "Mass", fmt(s.mass, 0) .. " kg" },
-      st.level and { "Level trim", "Level", "P " .. fmt(st.level.pitch * 100, 1) .. "%  R " .. fmt(st.level.roll * 100, 1) .. "%" } or false,
+      st.level and { "Lift scale", "Scale", string.format("BP %.2f BS %.2f SP %.2f SS %.2f",
+        st.level.scale.lift_bow_port, st.level.scale.lift_bow_stbd, st.level.scale.lift_stern_port,
+        st.level.scale.lift_stern_stbd) } or false,
       { "Thrust accel", "Thrust", fmt(sp.A, 2) .. " m/s2 at full" },
       { "Drag at 35", "Drag @35", fmt(sp.drag35, 2) .. " m/s2" },
       { "RCS yaw", "RCS yaw", fmt(st.hdg.yaw_b, 2) .. " deg/s2 at full" },
@@ -803,6 +810,9 @@ M.UFC = {
       L3 = { label = "SPD\nSET", action = set("spd") },
       R1 = { label = "CLR", action = function(x) x.ufc.text = "" end },
       R2 = { label = "BKSP", action = function(x) x.ufc.text = x.ufc.text:sub(1, -2) end },
+      -- Held attitude (ships with it switched on).
+      L4 = ctx.st and ctx.st.att and ctx.st.att.on and { label = "PIT\nSET", action = set("pitch") } or nil,
+      R3 = ctx.st and ctx.st.att and ctx.st.att.on and { label = "ROL\nSET", action = set("roll") } or nil,
     }
   end,
   draw = function(c, a, ctx)

@@ -98,6 +98,9 @@ function M.new(cfg, api)
     local lv1, lv2 = self.plane(vl)
     local s = {
       q = q,
+      -- World unit vectors of the hull's axes: up out of the deck, the bow,
+      -- and starboard.
+      up = util.rotate(q, up), fwd = f, right = r,
       lv1 = lv1, lv2 = lv2, -- velocity along the hull's own horizontal axes
       t = now,
       x = pos.x, y = pos.y, z = pos.z,
@@ -119,6 +122,15 @@ function M.new(cfg, api)
       s.track = (atan2(vel.x, -vel.z) * DEG) % 360
     end
     return s
+  end
+
+  -- World position of a point given in shipyard coordinates (CC:VS
+  -- transformPositionToWorld), or nil when the API cannot say.
+  function self.to_world(p)
+    if not (ship and ship.transformPositionToWorld) then return nil end
+    local ok, w = pcall(ship.transformPositionToWorld, { x = p.x, y = p.y, z = p.z })
+    if not ok or type(w) ~= "table" then return nil end
+    return { x = w.x or w[1], y = w.y or w[2], z = w.z or w[3] }
   end
 
   return self
