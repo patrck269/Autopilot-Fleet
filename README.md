@@ -254,8 +254,8 @@ The sideways brake never gives up. If a drift grows while it brakes, the bow axi
 | `rcs off` / `rcs on` | SYS: RCS OFF / RCS ON | Hand horizontal station keeping to the Eureka helm: corner RCS rests at 0, heading/sideslip control stops, and the rear thrust stops braking fore/aft drift in HOVER or zero-speed CRUISE. Nonzero CRUISE propulsion and altitude hold stay active. `rcs on` resumes from the current speed and heading. The setting survives a reboot (`/ap_rcs.off`) |
 | `doors open [bay]` / `doors close [bay]` | BOMB: DOOR OPEN / DOOR CLOSE | Bomb bay doors: the named bay, or every bay with doors (see Bomb bays) |
 | `salvo 1` (`3`, `5`, `10`, `all`) | BOMB: 1 3 5 10 ALL | Bombs per drop |
-| `drop [bay]` | BOMB: DROP | Drop one salvo from the named bay, or from every ready bay |
-| `reload [bay]` | BOMB: RELOAD then CONF RELOAD | Mark the bombs of the named bay (or of every bay) loaded again |
+| `drop [bay]` | BOMB: DROP (the bay shown) | Drop one salvo from the named bay, or from every ready bay |
+| `reload [bay]` | BOMB: RELOAD then CONF RELOAD (the bay shown) | Mark the bombs of the named bay (or of every bay) loaded again |
 | `nuke [bay]`, then `nuke confirm` | BOMB: NUKE then CONF NUKE | Nuclear release from a `kind = "nuke"` slot, Y ≥ 250, with flares (see Nuclear slots and flares) |
 | `flare [s]` | — | Fire the flare relays for s seconds (default 2, at most 10) |
 | `target X Z [Y]` / `target clear` | — | The weapons target block (shown on BOMB and NAV; not saved) |
@@ -432,7 +432,7 @@ At first start the displays take their formats from the preset (`mfd_defaults`):
 | NAV | Leg, phase, the point (name or X,Z), its altitude and bearing, distance, bearing to it and ETA, the HOLD fore/aft and sideways offsets, NAV speed, route length and waypoint names. HOVR/CRZ/STBY, NAV GO (fly the route), CLR ROUTE then CONF CLEAR, SPD ±5. Reached through MENU |
 | DOCK | Step size, the held point's offset ahead and to starboard, distance, altitude and heading against target, ground speed and drift. STEP 1/2/5/10, HOLD HERE, FWD/AFT/PORT/STBD, UP/DOWN, BRG −/+ by the step. Reached through MENU |
 | ENG | With gauges: main engine RPM and stress against capacity. Each actuator's applied and desired RPM against its cap, in the ship's order. Red: missing, or `DEAD` when found dead. Magenta: changed by another computer. Orange: held by the stress limit. A red bar: the last write failed |
-| BOMB | Only on ships with a bay. One bay at a time; with several, R2 `BAY n/m` steps through them. Bay map: lime loaded, yellow in the next salvo, gray used, red relay missing. `LOADED <left>/<total>  SALVO <size>`, the doors (or `NO DOORS`) and how long they have been open, and the reason the next drop would be refused or READY. Salvo size buttons, DOOR (the shown bay), DROP (every ready bay) and RELOAD then CONF RELOAD (every bay) |
+| BOMB | Only on ships with a bay. One bay at a time; with several, R2 `BAY n/m` steps through them. Bay map: lime loaded, yellow in the bay's next salvo, gray used, red relay missing. `LOADED <left>/<total>  SALVO <size>`, the doors (or `NO DOORS`) and how long they have been open, and the reason this bay's next drop would be refused or READY. Salvo size buttons, then DOOR, DROP (with the number of bombs it would release) and RELOAD then CONF RELOAD, each acting on the shown bay only |
 | CAL | Ground or airborne, sample count, hover RPM here and at target, air density, lift constant, altitude integral, mass, lift scale of each corner (four lift corners), learned thrust and drag, learned RCS turning and sideways strength, bow axis (learned or config). RECAL and RCS RESET |
 | SYS | Flight loop health (or `Flight #<id>` for a command center reading a remote flight computer), the draft-profile warning, start-up errors and warnings, live alerts, event log (RCS check results, damage), STBY, RCS OFF/ON, RCS CHECK, RCS APPLY, DEBUG, KILL |
 | UFC | Keypad: type a number, then ALT, BRG, or SPD SET |

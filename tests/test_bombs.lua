@@ -254,6 +254,7 @@ do
   -- The page draws both bays at 36x24 and 57x24.
   _G.colors = _G.colors or setmetatable({}, { __index = function() return 1 end })
   local pages = require("ap.pages")
+  bay:update(20) -- the AFT drop at 9 s has ended
   local st = bay:status(20, 250)
   for _, size in ipairs({ { 36, 24 }, { 57, 24 } }) do
     for shown = 1, 2 do
@@ -264,6 +265,22 @@ do
       A.eq(ok_draw, true, "BOMB page draws bay " .. shown .. " at " .. size[1] .. "x" .. size[2] .. ": " .. tostring(err))
       local buttons = pages.BOMB.osb(ctx, d)
       A.eq(buttons.R2 ~= nil, true, "BAY n/m button with two bays")
+      -- DROP and RELOAD act on the bay shown, and DROP shows that bay's state.
+      local name = shown == 1 and "FWD" or "AFT"
+      local sent = {}
+      local x = { now = 20, arm = ctx.arm, send = function(c, v) sent[#sent + 1] = { c, v } end }
+      buttons.L2.action(x)
+      A.eq(sent[1] and sent[1][1] .. " " .. tostring(sent[1][2]), "drop " .. name, "DROP on bay " .. name)
+      A.eq(buttons.L2.warn, shown == 2, "DROP ready only on the open (doorless) bay " .. name)
+      buttons.R1.action(x)
+      buttons = pages.BOMB.osb(ctx, d)
+      buttons.R1.action(x)
+      A.eq(sent[2] and sent[2][1] .. " " .. tostring(sent[2][2]), "reload " .. name, "CONF RELOAD on bay " .. name)
+      ctx.arm.reload = nil
+      A.eq(#st.list[shown].preview, 1, "bay " .. name .. " previews one bomb (salvo 1)")
+      for _, key in ipairs(st.list[shown].preview) do
+        A.eq(key:find(shown == 1 and "relay_a" or "relay_b", 1, true) ~= nil, true, "bay " .. name .. " preview " .. key)
+      end
     end
   end
 end

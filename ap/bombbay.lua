@@ -40,8 +40,8 @@ function M.new(cfg, P, store, log)
     idx = idx,
     b = bombs.new(idx),
     relays = {},
-    preview = nil,
-    preview_key = nil,
+    -- Cached next salvo: [0] of every ready bay, [i] of bay i alone.
+    previews = {},
     log = log or function() end,
     flares = nil,  -- ap/flares.lua object (set by ap/weapons.lua), or nil
     -- Nuclear release: { state = "CONFIRM"|"FLARES"|"RELEASED"|"OFF", t, key,
@@ -76,7 +76,7 @@ function M:scan()
     end
     self.relays[name] = present and P.wrap(name) or nil
   end
-  self.preview_key = nil
+  self.previews = {}
 end
 
 -- Every trigger off and every bay's doors closed: nothing left firing or
@@ -148,7 +148,7 @@ function M:release_slot(key, now, s)
   local why = self:release_reason(key, now, s)
   if why then return false, why end
   bombs.release(self.b, now, self.idx, self.relays, self.cfg, { key }, function() self:save() end)
-  self.preview_key = nil
+  self.previews = {}
   return true
 end
 
@@ -221,7 +221,7 @@ function M:command(c, v, s, now)
     local one, err = which(self, v)
     if one == false then return false, err end
     local keys, reason = bombs.drop(b, now, s and s.y, idx, self.relays, cfg, one, function() self:save() end)
-    self.preview_key = nil
+    self.previews = {}
     if not keys then return false, reason end
     return true, "dropped " .. table.concat(keys, ",")
   elseif c == "salvo" then
@@ -234,7 +234,7 @@ function M:command(c, v, s, now)
     if one == false then return false, err end
     local ok, reason = bombs.reload(b, idx, one)
     if not ok then return false, reason end
-    self.preview_key = nil
+    self.previews = {}
     self:save()
     return true, one and ("bay " .. idx.bays[one].name .. " reloaded") or "bombs reloaded"
   end
@@ -257,31 +257,42 @@ function M:update(now, s)
       self.log("NUKE ABORTED: " .. why)
     else
       bombs.release(self.b, now, self.idx, self.relays, self.cfg, { n.key }, function() self:save() end)
-      self.preview_key = nil
+      self.previews = {}
       n.state, n.t = "RELEASED", now
       self.log("NUKE RELEASED " .. n.key)
     end
   end
 end
 
--- Bay state for the displays. y: current altitude.
-function M:status(now, y)
-  local b, cfg, idx = self.b, self.cfg, self.idx
-  local available = bombs.available(b, idx, self.relays)
-  local used = self:used_keys()
-  -- A 10-bomb selection is too slow to run every status: cache it until the
-  -- salvo size, the used bombs, the ready bays or the relays change.
-  local reason, ready = bombs.check(b, now, y, idx, self.relays, cfg)
+-- Reason the next salvo of bay (a number, or nil for every ready bay)
+-- cannot drop (or nil), and the keys it would release. A 10-bomb selection
+-- is too slow to run every status: cached until the salvo size, the used
+-- bombs or the ready bays change.
+local function preview(self, now, y, used_text, bay)
+  local b, idx = self.b, self.idx
+  local reason, ready = bombs.check(b, now, y, idx, self.relays, self.cfg, bay)
   local ready_keys = {}
   for i in pairs(ready or {}) do ready_keys[#ready_keys + 1] = i end
   table.sort(ready_keys)
-  local key = tostring(b.size) .. ":" .. table.concat(used, ",") .. ":" .. table.concat(ready_keys, ",")
-  if key ~= self.preview_key then
-    self.preview_key = key
-    local pool = ready and bombs.available(b, idx, self.relays, ready) or available
-    local keys, why = bombs.select(idx, pool, b.size)
-    self.preview, self.preview_why = keys or {}, (not keys) and why or nil
+  local key = tostring(b.size) .. ":" .. used_text .. ":" .. table.concat(ready_keys, ",")
+  local p = self.previews[bay or 0]
+  if not p or p.key ~= key then
+    local only = ready or (bay and { [bay] = true }) or nil
+    local keys, why = bombs.select(idx, bombs.available(b, idx, self.relays, only), b.size)
+    p = { key = key, keys = keys or {}, why = (not keys) and why or nil }
+    self.previews[bay or 0] = p
   end
+  return reason or p.why, p.keys
+end
+
+-- Bay state for the displays. y: current altitude. reason and preview are
+-- for 'drop' (every ready bay); each bay's for 'drop <bay>'.
+function M:status(now, y)
+  local b, idx = self.b, self.idx
+  local cfg = self.cfg
+  local available = bombs.available(b, idx, self.relays)
+  local used_text = table.concat(self:used_keys(), ",")
+  local reason, keys = preview(self, now, y, used_text, nil)
   local list = {}
   local total = 0
   for i, bay in ipairs(idx.bays) do
@@ -296,6 +307,8 @@ function M:status(now, y)
       if sl.kind == "bomb" then total = total + 1 end
       if sl.kind == "nuke" and present and not b.used[sl.key] then nukes = nukes + 1 end
     end
+    local bay_reason, bay_keys = reason, keys
+    if #idx.bays > 1 then bay_reason, bay_keys = preview(self, now, y, used_text, i) end
     list[i] = {
       name = bay.name,
       has_doors = #bay.doors > 0,
@@ -305,6 +318,8 @@ function M:status(now, y)
       has_origin = bay.origin ~= nil,
       has_nukes = bombs.bay_has(idx, i, "nuke"),
       nukes_left = nukes,
+      reason = bay_reason,
+      preview = bay_keys,
       slots = slots,
     }
   end
@@ -312,8 +327,8 @@ function M:status(now, y)
   return {
     size = b.size,
     sizes = cfg.sizes,
-    reason = reason or self.preview_why,
-    preview = self.preview,
+    reason = reason,
+    preview = keys,
     total = total,
     left = #available,
     nukes_left = #bombs.available(b, idx, self.relays, nil, "nuke"),

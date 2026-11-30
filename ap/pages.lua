@@ -526,15 +526,18 @@ M.BOMB = {
       buttons.L1 = { label = open and "DOOR\nCLOSE" or "DOOR\nOPEN", lit = open,
         action = function(x) x.send("doors", { state = open and "close" or "open", bay = bay.name }) end }
     end
-    -- A ship with rocket pods and no bay has no drop or reload.
+    -- DROP and RELOAD act on the bay shown. A ship with rocket pods and no
+    -- bay has neither.
     local no_bays = ctx.st ~= nil and ctx.st.s ~= nil and b == nil
     if not no_bays then
-      buttons.L2 = { label = "DROP\n" .. (b and b.preview and #b.preview or 0), warn = b ~= nil and b.reason == nil,
-        action = function(x) x.send("drop") end }
+      local name = bay and bay.name
+      buttons.L2 = { label = "DROP\n" .. (bay and bay.preview and #bay.preview or 0),
+        warn = bay ~= nil and bay.reason == nil,
+        action = function(x) x.send("drop", name) end }
       buttons.R1 = { label = armed and "CONF\nRELOAD" or "RELOAD", warn = armed, action = function(x)
         if armed then
           x.arm.reload = nil
-          x.send("reload")
+          x.send("reload", name)
         else
           x.arm.reload = x.now
         end
@@ -631,7 +634,7 @@ M.BOMB = {
       return
     end
     local next_set = {}
-    for _, key in ipairs(b.preview or {}) do next_set[key] = true end
+    for _, key in ipairs(bay.preview or {}) do next_set[key] = true end
     local function bg(sl)
       if not sl.present then return colors.red end
       if sl.used then return colors.gray end
@@ -690,13 +693,13 @@ M.BOMB = {
         bay.doors_open and colors.orange or colors.white }
     end
     local preview = {}
-    for i, key in ipairs(b.preview or {}) do preview[i] = cell_text(key) end
+    for i, key in ipairs(bay.preview or {}) do preview[i] = cell_text(key) end
     local lines = {
       { "LOADED " .. b.left .. "/" .. b.total .. "  SALVO " .. tostring(b.size), colors.white },
     }
     if rk then lines[#lines + 1] = table.remove(extra, 1) end
     lines[#lines + 1] = doors
-    lines[#lines + 1] = { "NEXT DROP: " .. (b.reason or "READY"), b.reason and colors.red or colors.lime }
+    lines[#lines + 1] = { "NEXT DROP: " .. (bay.reason or "READY"), bay.reason and colors.red or colors.lime }
     if bay.has_nukes then
       lines[#lines + 1] = { "NUKES " .. bay.nukes_left, bay.nukes_left > 0 and colors.red or colors.gray }
     end
