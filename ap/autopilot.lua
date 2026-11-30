@@ -36,11 +36,14 @@ M.FLYING = { HOVER = true, CRUISE = true, NAV = true }
 local RCS = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
 -- Held tilt: acceleration (m/s^2) the pushers' or the RCS's props may lag
 -- what the tilt asks of them before the attitude target waits for them.
-local ALLOC_LAG = 0.13
+local ALLOC_LAG = 0.1
 -- The RCS's lag counts this much more (sideways drift is held more weakly).
 local SWAY_LAG_WEIGHT = 1.3
--- Held tilt: largest lead (deg) of the attitude target over the hull.
-local ATT_LEAD = 3
+-- Held tilt: largest lead (deg) of the attitude target over the hull. The
+-- pitch moves the lift's push fore and aft, which the paced pushers must
+-- answer; the roll moves it sideways, answered by the faster RCS.
+local ATT_LEAD_PITCH = 2
+local ATT_LEAD_ROLL = 3
 -- Held tilt: share of each 0.5 s window's unmodelled level-frame push taken
 -- into the allocation's correction (an observer on the model's error).
 local TRIM_RATE = 0.3
@@ -547,13 +550,13 @@ function M:attitude_step(s, dt, damaged)
   -- It also stays within ATT_LEAD of the hull, so the levelling's integral
   -- does not wind up behind a hull that cannot follow as fast.
   local step = (self.alloc_lag or 0) > ALLOC_LAG and 0 or a.rate * dt
-  local function move(cur, want, actual)
+  local function move(cur, want, actual, lead)
     local nxt = util.approach(cur, want, step)
-    if math.abs(nxt - actual) > ATT_LEAD and math.abs(nxt - actual) > math.abs(cur - actual) then return cur end
+    if math.abs(nxt - actual) > lead and math.abs(nxt - actual) > math.abs(cur - actual) then return cur end
     return nxt
   end
-  self.att.pitch = move(self.att.pitch, self.tgt.pitch, s.pitch)
-  self.att.roll = move(self.att.roll, self.tgt.roll + self.auto_roll, s.roll)
+  self.att.pitch = move(self.att.pitch, self.tgt.pitch, s.pitch, ATT_LEAD_PITCH)
+  self.att.roll = move(self.att.roll, self.tgt.roll + self.auto_roll, s.roll, ATT_LEAD_ROLL)
   return bank_lat
 end
 
@@ -818,7 +821,14 @@ function M:step(s, now, dt, bank)
     if lost.thrust then
       self.spd.win = nil
     else
-      self.spd:observe(s, thr_f, now)
+      -- With the force allocation on, the speed model is level-frame force
+      -- to level-frame acceleration (the lift leaning with a small pitch
+      -- pushes too; the allocation answers it with the pushers).
+      local spd_f = thr_f
+      if self:alloc_on() then
+        spd_f = self:level_equiv(s, lift_prop, thr_prop, sw_now, s.vx * s.up.x + s.vy * s.up.y + s.vz * s.up.z)
+      end
+      self.spd:observe(s, spd_f, now)
     end
     if self.check then
       -- Single corners at full are not normal flight: learn nothing from them.
@@ -924,7 +934,7 @@ function M:step(s, now, dt, bank)
   -- Tilted, the fore/aft and sideways loops see the props' forces as the
   -- level frame gets them (lift leaning forward pushes forward too).
   local f_now, sw_lvl, f_set, sw_set_lvl, thr_rpm = thr_f, sw_now, thr_f + pending, sw_set, thr_applied
-  if self:tilted() then
+  if tilted then
     f_now, sw_lvl = self:level_equiv(s, lift_prop, thr_prop, sw_now, inflow)
     f_set, sw_set_lvl = self:level_equiv(s, self.lift_now, thr_applied, sw_set, inflow)
     pending = f_set - f_now
