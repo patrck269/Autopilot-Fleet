@@ -239,9 +239,9 @@ local function both_script()
 
   press("monitor_6", "B1") -- MENU
   check(shows("monitor_6", "FORMAT MENU"), "MENU opens the format menu")
-  press("monitor_6", "T1") -- first page in the list: PFD (shown on monitor_5)
-  check(shows("monitor_6", "PFD") and shows("monitor_5", "ENGINE"),
-    "choosing PFD moves it to monitor_6 and sends ENG to monitor_5")
+  press("monitor_6", "T1") -- first page in the list: PFD (also on monitor_5)
+  check(shows("monitor_6", "PFD") and shows("monitor_5", "PFD"),
+    "choosing PFD shows it on monitor_6 too; monitor_5 keeps it")
 
   press("monitor_4", "B3") -- monitor_4 now holds display 2's formats: HSI, AP, CAL
   check(shows("monitor_4", "AUTOPILOT"), "format button B3 shows AP on monitor_4")

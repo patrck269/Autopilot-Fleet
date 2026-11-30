@@ -6,10 +6,9 @@
 --   bottom row: B1 MENU, B2-B4 the three formats programmed on this MFD
 --               (the lit one is shown), B5 SWAP
 -- Pressing an unlit format button shows that format; pressing the lit one (or
--- MENU) opens the format menu, where any page can be put on this MFD. A page
--- is only ever shown on one MFD: choosing one that another MFD is showing
--- moves it here and sends this MFD's old page there. SWAP exchanges the whole
--- MFD with its partner (1<->2, 3<->4, ...), like the left/right MFD swap in a
+-- MENU) opens the format menu, where any page can be put on this MFD. Any
+-- number of MFDs may show the same page. SWAP exchanges the whole MFD with
+-- its partner (1<->2, 3<->4, ...), like the left/right MFD swap in a
 -- fighter cockpit.
 local canvas = require("ap.canvas")
 
@@ -94,7 +93,6 @@ function M.new(displays, pages, saved, defaults)
     self.displays[i] = mfd
     self.by_name[d.name] = mfd
   end
-  self:dedupe()
   return self
 end
 
@@ -131,48 +129,23 @@ function M:shown(d)
   return d.slots[d.sel]
 end
 
--- Who shows page id (other than skip)?
+-- The other MFDs (not skip) showing page id: a list of their names.
 function M:showing(id, skip)
+  local list = {}
   for _, d in ipairs(self.displays) do
-    if d ~= skip and self:shown(d) == id then return d end
+    if d ~= skip and self:shown(d) == id then list[#list + 1] = d.name end
   end
-  return nil
+  return list
 end
 
--- Make every shown page unique (after loading a saved layout).
-function M:dedupe()
-  local used = {}
-  for _, d in ipairs(self.displays) do
-    local id = self:shown(d)
-    if used[id] then
-      for _, p in ipairs(self.pages) do
-        if not used[p.id] then
-          self:place(d, d.sel, p.id)
-          id = p.id
-          break
-        end
-      end
-    end
-    used[id] = true
-  end
-end
-
--- Show page id on MFD d; the MFD that was showing it gets d's old page.
+-- Show page id on MFD d (in its selected format slot).
 function M:show(d, id)
-  local old = self:shown(d)
-  if old == id then return end
-  local other = self:showing(id, d)
   self:place(d, d.sel, id)
-  if other then self:place(other, other.sel, old) end
 end
 
 -- Select format slot k on MFD d.
 function M:select(d, k)
-  local id = d.slots[k]
-  local old = self:shown(d)
-  local other = self:showing(id, d)
   d.sel = k
-  if other then self:place(other, other.sel, old) end
 end
 
 function M:partner(d)
@@ -298,13 +271,20 @@ function M:draw_menu(d, c, area)
   c:write(area.x, area.y + 2, "this display.", colors.lightGray)
   local y = area.y + 4
   for _, p in ipairs(self.pages) do
-    local where = self:showing(p.id, nil)
+    local here = self:shown(d) == p.id
+    local others = self:showing(p.id, d)
     local tag = ""
-    if where == d then tag = "  (here)" elseif where then tag = "  (on " .. where.name .. ")" end
+    if here then
+      tag = "  (here)"
+    elseif #others == 1 then
+      tag = "  (on " .. others[1] .. ")"
+    elseif #others > 1 then
+      tag = "  (on " .. #others .. " MFDs)"
+    end
     local text = string.format("%-4s %s%s", p.id, p.title, tag)
     -- Too wide for this display: drop the title, keep where it is shown.
     if #text > area.w then text = string.format("%-4s%s", p.id, tag) end
-    c:write(area.x, y, text, where == d and colors.lime or colors.white)
+    c:write(area.x, y, text, here and colors.lime or colors.white)
     y = y + 1
   end
 end

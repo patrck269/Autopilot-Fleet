@@ -1,5 +1,6 @@
--- MFD format slots: every display keeps three different formats and every
--- page is shown on at most one display, whatever is pressed or loaded.
+-- MFD format slots: every display keeps three different formats whatever
+-- is pressed or loaded, and a page picked on one display never changes
+-- another (several may show the same page).
 -- Run from the repo root: lua tests/test_mfd.lua
 package.path = "./?.lua;" .. package.path
 colors = setmetatable({}, { __index = function() return 1 end })
@@ -17,51 +18,72 @@ end
 
 local failures = 0
 local function check(m, label)
-  local shown = {}
   for _, d in ipairs(m.displays) do
     local s = d.slots
     if s[1] == s[2] or s[1] == s[3] or s[2] == s[3] then
       failures = failures + 1
       print(string.format("FAIL  %s: %s holds %s/%s/%s", label, d.name, s[1], s[2], s[3]))
     end
-    local id = m:shown(d)
-    if shown[id] then
-      failures = failures + 1
-      print(string.format("FAIL  %s: %s shown on %s and %s", label, id, shown[id], d.name))
-    end
-    shown[id] = d.name
   end
 end
 
+-- Every display's slots and selection, but d's.
+local function others(m, d)
+  local parts = {}
+  for _, e in ipairs(m.displays) do
+    if e ~= d then parts[#parts + 1] = e.name .. "=" .. table.concat(e.slots, ",") .. "/" .. e.sel end
+  end
+  return table.concat(parts, " ")
+end
+
 -- Every page picked from the menu on every display, then every format
--- button, on four- and six-display cockpits.
+-- button, on four- and six-display cockpits: the other displays never
+-- change.
 for _, n in ipairs({ 4, 6 }) do
   local m = mfd.new(displays(n), pages, nil, DEFAULTS)
   check(m, n .. " displays at start")
   for _, d in ipairs(m.displays) do
     for _, id in ipairs(IDS) do
+      local before = others(m, d)
       m:show(d, id)
       check(m, n .. " displays, " .. id .. " from the menu on " .. d.name)
+      if m:shown(d) ~= id or others(m, d) ~= before then
+        failures = failures + 1
+        print(string.format("FAIL  %d displays: %s from the menu on %s changed another display", n, id, d.name))
+      end
     end
     for k = 1, 3 do
+      local before = others(m, d)
       m:select(d, k)
       check(m, n .. " displays, format " .. k .. " on " .. d.name)
+      if others(m, d) ~= before then
+        failures = failures + 1
+        print(string.format("FAIL  %d displays: format %d on %s changed another display", n, k, d.name))
+      end
     end
     m:swap(d)
     check(m, n .. " displays, SWAP on " .. d.name)
   end
+  -- The same page on every display at once.
+  for _, d in ipairs(m.displays) do m:show(d, "PFD") end
+  for _, d in ipairs(m.displays) do
+    if m:shown(d) ~= "PFD" then
+      failures = failures + 1
+      print(string.format("FAIL  %d displays: PFD on every display, %s shows %s", n, d.name, m:shown(d)))
+    end
+  end
 end
 
 -- A layout saved by the old menu, with repeated formats, loads clean and
--- keeps the pages that were on screen.
+-- keeps the pages that were on screen, also a page shown on two displays.
 local saved = {
   monitor_1 = { slots = { "HSI", "HSI", "CAL" }, sel = 2 },
   monitor_2 = { slots = { "UFC", "UFC", "UFC" }, sel = 2 },
-  monitor_3 = { slots = { "SYS", "ENG", "ENG" }, sel = 2 },
+  monitor_3 = { slots = { "SYS", "UFC", "ENG" }, sel = 2 },
 }
 local m = mfd.new(displays(3), pages, saved, DEFAULTS)
 check(m, "saved layout with repeats")
-local was = { "HSI", "UFC", "ENG" }
+local was = { "HSI", "UFC", "UFC" }
 for i, d in ipairs(m.displays) do
   if m:shown(d) ~= was[i] then
     failures = failures + 1

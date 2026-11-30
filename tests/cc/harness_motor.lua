@@ -292,15 +292,15 @@ local function both_script()
 
   press("monitor_6", "B1") -- MENU
   check(shows("monitor_6", "FORMAT MENU"), "MENU opens the format menu")
-  press("monitor_6", "T1") -- first page in the list: PFD (shown on monitor_5)
-  check(shows("monitor_6", PFD) and shows("monitor_5", HSI),
-    "choosing PFD moves it to monitor_6 and sends HSI to monitor_5")
+  press("monitor_6", "T1") -- first page in the list: PFD (also on monitor_5)
+  check(shows("monitor_6", PFD) and shows("monitor_5", PFD),
+    "choosing PFD shows it on monitor_6 too; monitor_5 keeps it")
 
   press("monitor_4", "B3") -- monitor_4 holds display 2's formats: BOMB, HSI, ENG
-  check(shows("monitor_4", HSI) and shows("monitor_5", "BOMB BAY"),
-    "format button B3 shows HSI on monitor_4 and moves BOMB to monitor_5")
+  check(shows("monitor_4", HSI) and shows("monitor_5", PFD),
+    "format button B3 shows HSI on monitor_4; monitor_5 keeps PFD")
 
-  press("monitor_5", "B4") -- monitor_5 formats: BOMB, AP, UFC -> UFC
+  press("monitor_5", "B4") -- monitor_5 formats: PFD, AP, UFC -> UFC
   check(shows("monitor_5", "KEYPAD"), "monitor_5 shows the keypad")
   keypad("monitor_5", "120")
   check(shows("monitor_5", "> 120_"), "keypad scratchpad reads 120", screen("monitor_5"):match("> [^\n]*"))
@@ -317,7 +317,8 @@ local function both_script()
   local band = 1.0
   check(math.abs(w.y - 120) < band, "still at 120 five seconds later (within the hold band)", string.format("y %.2f", w.y))
 
-  press("monitor_5", "B2") -- BOMB
+  press("monitor_5", "B1") -- MENU
+  press("monitor_5", "L2") -- the seventh page: BOMB, in the UFC slot
   check(shows("monitor_5", "BOMB BAY"), "monitor_5 back on BOMB")
   type_line("doors open")
   sleep(1.2) -- one-second door lockout, plus command delivery
@@ -390,7 +391,7 @@ local function both_script()
   local reverse_speed = w.vx * math.sin(a) - w.vz * math.cos(a)
   check(math.abs(reverse_speed + 5) < 1, "typed negative speed cruises astern", string.format("%.2f m/s", reverse_speed))
   press("monitor_7", "B1") -- MENU
-  press("monitor_7", "T2") -- AP on the narrow display; ENG moves to monitor_5
+  press("monitor_7", "T2") -- AP on the narrow display too (monitor_5 shows it)
   check(shows("monitor_7", "AUTOPILOT") and shows("monitor_7", "SPD 0"), "narrow AP displays the speed-zero button")
   dump("reverse AP")
   press("monitor_7", "R0")
