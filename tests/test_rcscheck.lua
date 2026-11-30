@@ -1,7 +1,7 @@
 -- Layout inference from slide and bearing evidence, including missing slide.
 package.path = "./?.lua;" .. package.path
 local check = require("ap.rcscheck")
-local cfg = dofile("ap/config.lua")
+local cfg = dofile("tests/cfg.lua")("bomber")
 local corners = check.CORNERS
 local response = {
   bow_port = { dside = -0.5, dfwd = 0, dh = -0.4 },

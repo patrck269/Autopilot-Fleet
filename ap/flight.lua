@@ -1,27 +1,45 @@
--- Flight loop: checks peripherals, then runs the control loop, the motor
--- writer and the command receiver. The bomb bay runs here too. The command
--- center (ap/command.lua) owns the terminal and the monitors.
+-- Flight computer program: checks peripherals, then runs the control loop,
+-- the actuator writer, gauge polling (ships with gauges), the bomb bay, the
+-- command link and, on a flight-only computer, the terminal.
 local util = require("ap.util")
 local checks = require("ap.checks")
 local telemetry = require("ap.telemetry")
-local actuators = require("ap.actuators")
+local bankmod = require("ap.bank")
+local layout = require("ap.layout")
 local autopilot = require("ap.autopilot")
 local bombbay = require("ap.bombbay")
 local store = require("ap.store")
-local recorder = require("ap.recorder")
 local cmdline = require("ap.cmdline")
+local recorder = require("ap.recorder")
 local guard = require("ap.guard")
 
 local M = {}
 
 -- Commands handled by the bomb bay instead of the autopilot.
 local BAY = { doors = true, drop = true, salvo = true, reload = true }
+
 -- Flight recorder commands.
 local REC = { rec_on = true, rec_off = true }
 -- Commands that change the saved waypoints or route.
 local NAV_SAVE = { route_add = true, route_clear = true, wp_save = true, wp_del = true }
 
--- opts = { link = link object }
+local function show_errors(title, errors, warnings)
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  term.setCursorPos(1, 1)
+  term.setTextColor(colors.red)
+  print(title)
+  for _, e in ipairs(errors) do print("  ERROR: " .. e) end
+  term.setTextColor(colors.orange)
+  for _, w in ipairs(warnings) do print("  WARN:  " .. w) end
+  term.setTextColor(colors.lightGray)
+  print("")
+  print("Fix the wiring or /ap_ship.lua; checking again")
+  print("when a peripheral is attached (and every 2 s).")
+  term.setTextColor(colors.white)
+end
+
+-- opts = { link = link object, role = "flight"|"both", terminal = bool }
 function M.run(cfg, opts)
   local P = peripheral
   local link = opts.link
@@ -30,14 +48,18 @@ function M.run(cfg, opts)
 
   -- An RCS layout found by an earlier RCS check overrides the config names.
   local saved = store.load(cfg.cal_file)
-  if saved then actuators.apply_layout(cfg, saved.rcs_map) end
+  local lay = layout.of(cfg)
+  if saved and bankmod.apply_layout(cfg, saved.rcs_map) then
+    print("RCS layout from the last RCS check is in use")
+  end
 
-  -- 1. Required modems and the ship API. Motors are not required: the
-  -- program flies with the ones present.
+  -- 1. Required modems and APIs. Actuators that are missing are flown
+  --    without (the bank reports them); nothing is driven until this passes.
   while true do
     local errors
-    errors, warnings = checks.flight(cfg, env)
+    errors, warnings = checks.flight(cfg, env, opts.role)
     if #errors == 0 then break end
+    if opts.terminal then show_errors("AUTOPILOT 4.0 FLIGHT: START-UP CHECK FAILED", errors, warnings) end
     link:send_status({ errors = errors, warnings = warnings })
     local timer = os.startTimer(2)
     while true do
@@ -48,16 +70,23 @@ function M.run(cfg, opts)
   end
 
   local devices = {}
-  for id, c in pairs(cfg.motors) do devices[id] = checks.motor_ok(cfg, P, id) and P.wrap(c.name) or nil end
-  local bank = actuators.new(cfg, devices)
+  for id, c in pairs(cfg.actuators) do
+    devices[id] = checks.motor_ok(cfg, P, id) and P.wrap(c.name) or nil
+  end
+  local bank = bankmod.new(cfg, devices, os.clock)
   bank:seed()
-  local bay = bombbay.new(cfg, P, store)
-  bay:scan()
-  bay:safe()
+  -- Ships with a bomb bay: its relays, with every trigger off and the doors shut.
+  local bay = #cfg.bays > 0 and bombbay.new(cfg, P, store) or nil
+  if bay then
+    bay:scan()
+    bay:safe()
+  end
   local tel = telemetry.new(cfg, { ship = ship, aero = aero, clock = os.clock })
   local ap = autopilot.new(cfg, saved, tel.rho_at(62), tel,
     { rcs_off = fs.exists(cfg.rcs_off_file), nav = store.load(cfg.nav_file) })
   local rec = recorder.new(cfg)
+  local ship_id = ship.getId and ship.getId() or nil
+  local others = {} -- other flight computers heard on this ship: id -> time
   local slug = ship.getSlug and ship.getSlug() or "ship"
 
   local last_s = tel.read()
@@ -66,8 +95,8 @@ function M.run(cfg, opts)
   local lift = bank:effective("lift")
   if lift > 0 then
     -- Seed the hover from the lift only without a saved calibration: a ship
-    -- that was not ticking leaves the lift wherever a wound-up loop put it.
-    -- A missing lift motor makes the collective say nothing about the hover.
+    -- that was not ticking leaves it wherever a wound-up loop put it. A
+    -- missing lift actuator makes the collective say nothing about the hover.
     if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) and not bank:group_lost("lift") then
       ap.alt:seed_from_hover(lift, last_s.rho)
     end
@@ -75,6 +104,7 @@ function M.run(cfg, opts)
     ap:engage("HOVER", last_s)
   end
 
+  local gauges = { rpm = nil, su = nil, cap = nil }
   local faults = {}
   local message = "ready"
   local last_saved = ap:saved()
@@ -93,7 +123,7 @@ function M.run(cfg, opts)
     local tgt_alt = ap.tgt.alt or s.y
     local rho_t = tel.rho_at(tgt_alt)
     return {
-      slug = slug, t = now,
+      ship = ship_id, slug = slug, t = now,
       mode = ap.mode,
       tgt = { alt = ap.tgt.alt, brg = ap.tgt.brg, spd = ap.tgt.spd },
       s = {
@@ -119,9 +149,16 @@ function M.run(cfg, opts)
         bow = util.axis_name(tel.forward), bow_learned = ap.bow_learned,
         rcs_checking = ap.check ~= nil, rcs_found = ap.rcs_found ~= nil, rcs_layout = ap.rcs_map ~= nil,
       },
-      level = { pitch = ap.level.trim_pitch, roll = ap.level.trim_roll },
-      motors = bank:snapshot(now),
-      bomb = bay:status(now, s.y),
+      act = bank:snapshot(now),
+      damage = {
+        dead = ap.damage:dead_list(), weak = ap.damage.weak, sinking = ap.sinking == true,
+        impact = ap.damage.impact_until ~= nil, reallocate = cfg.damage.reallocate,
+      },
+      eng = cfg.gauges and gauges or nil,
+      level = ap.level and { pitch = ap.level.trim_pitch, roll = ap.level.trim_roll } or nil,
+      bays = bay and bay:status(now, s.y) or nil,
+      ship_name = cfg.ship,
+      draft = cfg.draft,
       nav = {
         phase = ap.nav.phase,
         last = ap.nav.last,
@@ -140,11 +177,18 @@ function M.run(cfg, opts)
   end
 
   local reboot_at = nil
-  local function handle(msg)
+  local function handle(msg, from)
     if type(msg) ~= "table" then return end
+    if msg.ship and ship_id and msg.ship ~= ship_id then return end
+    -- Over rednet only commands addressed to this ship are taken.
+    if type(from) == "number" and not (ship_id ~= nil and msg.ship == ship_id) then return end
     local ok, text
     if BAY[msg.c] then
-      ok, text = bay:command(msg.c, msg.v, last_s, os.clock())
+      if bay then
+        ok, text = bay:command(msg.c, msg.v, last_s, os.clock())
+      else
+        ok, text = false, "no bomb bay on this ship"
+      end
     elseif REC[msg.c] then
       if msg.c == "rec_on" then
         ok, text = rec:start()
@@ -158,7 +202,7 @@ function M.run(cfg, opts)
       if ok and msg.c == "mode" and msg.v == "KILL" then bank:kill() end
       if ok and msg.c == "rcs_apply" then
         -- The layout picks which peripheral drives which corner: save it and
-        -- restart so every motor is wrapped under its new corner. The lift
+        -- restart so every actuator is wrapped under its new corner. The lift
         -- keeps spinning, so the restarted program takes over in HOVER.
         store.save(cfg.cal_file, ap:saved())
         reboot_at = os.clock() + 1
@@ -170,7 +214,7 @@ function M.run(cfg, opts)
       if ok and msg.c == "rcs_reset" then store.save(cfg.cal_file, ap:saved()) end
     end
     message = text
-    link:reply({ ok = ok, text = text, seq = msg.seq })
+    if from and from ~= "terminal" and from ~= "host" then link:reply(from, { ok = ok, text = text, seq = msg.seq }) end
     link:send_status(status(os.clock()))
     sent_at = os.clock()
     return ok, text
@@ -206,7 +250,7 @@ function M.run(cfg, opts)
         local cmd, err = cmdline.parse(line)
         local ok, reply
         if type(cmd) == "table" then
-          ok, reply = handle(cmd)
+          ok, reply = handle(cmd, "host")
         else
           ok, reply = false, cmd == "help" and "help is terminal-only" or err
         end
@@ -217,10 +261,9 @@ function M.run(cfg, opts)
     if now - host_seen < hc.active then store.save(hc.status, host_snapshot(now)) end
   end
 
-  -- Periodic calibration save: returns nil when nothing moved enough to
-  -- save, else whether the save worked (last_saved only moves on success,
-  -- so a failed save is tried again next time).
-  local function save_calibration()
+  -- Periodic calibration save: nil when nothing changed, else whether the
+  -- save worked (a failed one is tried again next time).
+  local function save_cal()
     local cur = ap:saved()
     local function moved(a, b, tol)
       if a == nil or b == nil then return a ~= b end
@@ -246,8 +289,6 @@ function M.run(cfg, opts)
     local last = os.clock()
     local save_at = os.clock() + 30
     local host_at = os.clock()
-    -- Continuous control failure (no telemetry, or the autopilot raising):
-    -- hold safely and, after fault_reboot s, reboot.
     local watch = guard.watch(cfg.fault_reboot)
     while true do
       local ev, id = os.pullEvent("timer")
@@ -256,6 +297,14 @@ function M.run(cfg, opts)
         local now = os.clock()
         local dt = util.clamp(now - last, 0.05, 0.5)
         last = now
+        local me, locked = os.getComputerID(), false
+        for id, t in pairs(others) do
+          if now - t > 5 then others[id] = nil elseif id < me then locked = true end
+        end
+        bank.locked = locked
+        -- One control step. If telemetry or the autopilot fails, the ship is
+        -- held safely (hover lift, no thrust or RCS) and the step is retried;
+        -- after fault_reboot s of continuous failure the computer reboots.
         local out
         local ok, s = pcall(tel.read)
         if ok then
@@ -268,7 +317,6 @@ function M.run(cfg, opts)
           else
             if res == "Terminated" then error(res, 0) end
             faults.control = "CONTROL ERROR: " .. tostring(res)
-            -- A route cannot be trusted to a failing step: stop where we are.
             if ap.mode == "NAV" then pcall(ap.engage, ap, "HOVER", s) end
           end
         else
@@ -279,18 +327,18 @@ function M.run(cfg, opts)
           watch:good()
         else
           local safe_ok, safe = pcall(ap.safe_out, ap, last_s)
-          out = safe_ok and safe or {}
+          out = safe_ok and type(safe) == "table" and safe or {}
           if watch:bad(now) then
             guard.log(cfg.crash_file, "flight", string.format("control failed for %g s: %s", cfg.fault_reboot,
               tostring(faults.control or faults.telemetry)))
             os.reboot()
           end
         end
-        for _, ch in ipairs(actuators.ORDER) do bank:set(ch, out[ch]) end
+        for _, ch in ipairs(lay.order) do bank:set(ch, out[ch]) end
         if ok and rec.h and not guard.call(faults, "rec", "RECORDER", rec.sample, rec, now, s, ap, bank) then
           pcall(rec.stop, rec)
         end
-        guard.call(faults, "bay", "BOMB BAY", bay.update, bay, now)
+        if bay then guard.call(faults, "bay", "BOMB BAY", bay.update, bay, now) end
         if now - sent_at >= cfg.status_period then
           guard.call(faults, "status", "STATUS", function() link:send_status(status(now)) end)
           sent_at = now
@@ -302,13 +350,15 @@ function M.run(cfg, opts)
         if reboot_at and now >= reboot_at then os.reboot() end
         if now >= save_at then
           save_at = now + 30
-          local done, saved_ok = guard.call(faults, "save", "SAVE", save_calibration)
+          local done, saved_ok = guard.call(faults, "save", "SAVE", save_cal)
           if done and saved_ok == false then faults.save = "CALIBRATION SAVE FAILED" end
         end
       end
     end
   end
 
+  -- Writes the actuators. A failing write is reported and retried after a
+  -- tick, so one bad actuator cannot spin this loop.
   local function writer()
     while true do
       local ok, id = pcall(bank.service, bank, os.clock())
@@ -323,10 +373,32 @@ function M.run(cfg, opts)
     end
   end
 
-  -- A motor that comes back is wrapped and read again; one that goes is
-  -- modelled at its last RPM (see actuators.set_device).
+  -- Ships with gauges (cfg.gauges): engine speed and stress every 0.5 s.
+  local function gauge_poll()
+    while true do
+      local speedo, stress = P.wrap(cfg.gauges.speedometer), P.wrap(cfg.gauges.stressometer)
+      local rpm, su, cap
+      if speedo then
+        local ok, v = pcall(speedo.getSpeed)
+        if ok then rpm = v end
+      end
+      if stress then
+        local ok, v = pcall(stress.getStress)
+        if ok then su = v end
+        local ok2, c = pcall(stress.getStressCapacity)
+        if ok2 then cap = c end
+      end
+      gauges.rpm, gauges.su, gauges.cap = rpm, su, cap
+      if bank.set_stress then bank:set_stress(su, cap, os.clock()) end
+      faults.gauges = (rpm == nil or su == nil) and "ENGINE GAUGE READ FAILED" or nil
+      sleep(0.5)
+    end
+  end
+
+  -- An actuator that comes back is wrapped and read again; one that goes is
+  -- modelled at its last RPM (see bank.set_device). Bay relays likewise.
   local function rescan()
-    for id, c in pairs(cfg.motors) do
+    for id, c in pairs(cfg.actuators) do
       local present = checks.motor_ok(cfg, P, id)
       if present and bank.ch[id].dev == nil then
         bank:set_device(id, P.wrap(c.name))
@@ -335,22 +407,114 @@ function M.run(cfg, opts)
         bank:set_device(id, nil)
       end
     end
-    bay:scan()
+    if bay then bay:scan() end
   end
 
   local function receiver()
     while true do
       local ev = { os.pullEvent() }
-      local kind, msg = link:parse(ev)
+      local kind, msg, from = link:parse(ev)
       if kind == "cmd" then
-        guard.call(faults, "cmd", "COMMAND", handle, msg)
+        guard.call(faults, "cmd", "COMMAND", handle, msg, from)
+      elseif kind == "status" and from ~= "local" and type(from) == "number"
+        and msg.ship ~= nil and msg.ship == ship_id then
+        -- Another flight computer on this ship. Two writers would fight over
+        -- every actuator; the lower computer ID keeps control.
+        others[from] = os.clock()
       elseif ev[1] == "peripheral" or ev[1] == "peripheral_detach" then
         guard.call(faults, "periph", "PERIPHERALS", rescan)
       end
     end
   end
 
-  parallel.waitForAny(control, writer, receiver)
+  local function terminal()
+    local prompt = cmdline.prompt()
+    local help_top = nil -- first help line on screen; nil while help is closed
+    local function help_size()
+      local _, h = term.getSize()
+      return h - 4 -- title row, footer row, reply row and prompt row
+    end
+    local redraw = os.startTimer(0.5)
+    local function draw()
+      local st = status(os.clock())
+      local w, h = term.getSize()
+      term.setBackgroundColor(colors.black)
+      term.clear()
+      local function line(y, text, color)
+        term.setCursorPos(1, y)
+        term.setTextColor(color or colors.white)
+        term.write(text:sub(1, w))
+      end
+      if help_top then
+        local lines, top, page, pages = cmdline.help_view(help_top, help_size())
+        help_top = top
+        line(1, string.format("HELP  page %d/%d", page, pages), colors.yellow)
+        for i, hl in ipairs(lines) do line(1 + i, hl, colors.lightGray) end
+        line(h - 2, "up/down, PgUp/PgDn, wheel: scroll  Enter: close", colors.gray)
+      else
+        local s = st.s
+        line(1, "AUTOPILOT 4.0 FLIGHT  " .. cfg.ship .. "  " .. st.slug, colors.yellow)
+        line(2, "Mode " .. st.mode .. "   ALT " .. st.alt.phase .. "   SPD " .. st.spd.phase,
+          st.mode == "KILL" and colors.red or colors.lime)
+        line(3, string.format("Y %s -> %s  VS %s m/s", util.fmt(s.y, 1), util.fmt(st.tgt.alt, 0), util.fmt(s.vy, 2)))
+        line(4, string.format("HDG %s -> %s  SPD %s -> %s m/s", util.compass(s.hdg), util.compass(st.tgt.brg),
+          util.fmt(s.v_fwd, 1), util.fmt(st.tgt.spd, 0)))
+        line(5, string.format("Pitch %s  Roll %s  Hover %s RPM", util.fmt(s.pitch, 1), util.fmt(s.roll, 1),
+          util.fmt(st.alt.hover_now, 0)))
+        local y = 6
+        for _, id in ipairs(lay.order) do
+          local r = st.act[id]
+          line(y, string.format("%-16s %6s / %6s", r.label, util.fmt(r.app, 0), util.fmt(r.des, 0)),
+            r.present and colors.lightGray or colors.red)
+          y = y + 1
+        end
+        for i = 1, math.min(#st.alerts, h - y - 2) do
+          line(y, st.alerts[i], colors.orange)
+          y = y + 1
+        end
+      end
+      line(h - 1, message or "type help for commands (help 2 for page 2)", colors.lightGray)
+      line(h, "> " .. prompt.text, colors.white)
+      term.setCursorPos(math.min(w, 3 + #prompt.text), h)
+      term.setCursorBlink(true)
+    end
+    while true do
+      local ev = { os.pullEvent() }
+      if ev[1] == "timer" and ev[2] == redraw then
+        redraw = os.startTimer(0.5)
+        draw()
+      elseif help_top and (ev[1] == "mouse_scroll"
+        or (ev[1] == "key" and (ev[2] == keys.up or ev[2] == keys.down or ev[2] == keys.pageUp or ev[2] == keys.pageDown))) then
+        local size = help_size()
+        local step = ev[1] == "mouse_scroll" and ev[2]
+          or ev[2] == keys.up and -1 or ev[2] == keys.down and 1
+          or ev[2] == keys.pageUp and -size or size
+        help_top = help_top + step
+        draw()
+      else
+        local line = prompt.handle(ev)
+        if line then
+          local cmd, err = cmdline.parse(line)
+          help_top = nil
+          if cmd == "help" then
+            help_top = ((err or 1) - 1) * help_size() + 1
+          elseif cmd then
+            handle(cmd, "terminal")
+          elseif err ~= "" then
+            message = err
+          end
+          draw()
+        elseif ev[1] == "char" or ev[1] == "key" then
+          draw()
+        end
+      end
+    end
+  end
+
+  local tasks = { control, writer, receiver }
+  if cfg.gauges then tasks[#tasks + 1] = guard.forever("gauges", gauge_poll, cfg.crash_file) end
+  if opts.terminal then tasks[#tasks + 1] = guard.forever("terminal", terminal, cfg.crash_file) end
+  parallel.waitForAny(table.unpack(tasks))
 end
 
 return M

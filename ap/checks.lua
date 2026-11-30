@@ -1,13 +1,19 @@
 -- Start-up checks: every modem and peripheral the autopilot depends on.
--- Each function returns errors (fatal: the program will not fly)
+-- Each function returns errors (fatal: the program will not fly or connect)
 -- and warnings (shown, but the program runs).
-local actuators = require("ap.actuators")
+local layout = require("ap.layout")
 
 local M = {}
 
 local TYPES = {
-  motor = "electric_motor",
+  speedometer = "Create_Speedometer",
+  stressometer = "Create_Stressometer",
   relay = "redstone_relay",
+}
+-- Peripheral type of an actuator, per driver.
+M.ACTUATOR_TYPE = {
+  motor = "electric_motor",
+  rsc = "Create_RotationSpeedController",
 }
 
 local function has_type(P, name, wanted)
@@ -38,16 +44,22 @@ function M.modems(P)
   return found
 end
 
--- Is motor id (a cfg.motors key) attached and an electric motor?
+local function device(P, list, label, name, wanted)
+  if not P.isPresent(name) then
+    list[#list + 1] = "Missing " .. label .. " (" .. name .. ")"
+  elseif not has_type(P, name, wanted) then
+    list[#list + 1] = label .. " (" .. name .. ") is a " .. tostring(P.getType(name)) .. ", expected " .. wanted
+  end
+end
+
+-- Is actuator id (a cfg.actuators key) attached and of the driver's type?
 function M.motor_ok(cfg, P, id)
-  local name = cfg.motors[id].name
-  return P.isPresent(name) and has_type(P, name, TYPES.motor) or false
+  local name = cfg.actuators[id].name
+  return P.isPresent(name) and has_type(P, name, M.ACTUATOR_TYPE[cfg.driver]) or false
 end
 
 -- env = { peripheral = P, ship = ship API or nil, aero = aero API or nil }
--- Motors never block flight: the program flies with the ones present (the
--- motor bank reports the missing ones).
-function M.flight(cfg, env)
+function M.flight(cfg, env, role)
   local P = env.peripheral
   local errors, warnings = {}, {}
   if env.ship == nil then
@@ -58,30 +70,48 @@ function M.flight(cfg, env)
   end
   local modems = M.modems(P)
   if #modems.wired == 0 then
-    errors[#errors + 1] = "No wired modem: the motors and relays are reached over a wired modem"
+    errors[#errors + 1] = "No wired modem: the actuators, gauges and relays are reached over a wired modem"
   end
-  for _, id in ipairs(actuators.ORDER) do
-    local c = cfg.motors[id]
-    if P.isPresent(c.name) and not has_type(P, c.name, TYPES.motor) then
-      warnings[#warnings + 1] = c.label .. " (" .. c.name .. ") is a " .. tostring(P.getType(c.name))
-        .. ", expected " .. TYPES.motor
+  if role == "flight" and #modems.wired + #modems.wireless == 0 then
+    errors[#errors + 1] = "No modem for the command center link (wired or wireless)"
+  end
+  -- The program flies with the actuators that are there; a missing one is
+  -- reported by the bank (MISSING / LOST alerts).
+  local wanted = M.ACTUATOR_TYPE[cfg.driver]
+  for _, id in ipairs(layout.of(cfg).order) do
+    local c = cfg.actuators[id]
+    if P.isPresent(c.name) and not M.motor_ok(cfg, P, id) then
+      warnings[#warnings + 1] = c.label .. " (" .. c.name .. ") is a " .. tostring(P.getType(c.name)) .. ", expected " .. wanted
     end
   end
-  -- The bomb bay never blocks flight: missing relays are warnings.
-  local b = cfg.bombs
-  local function relay_present(id)
-    local name = b.relay_prefix .. id
+  -- Without the gauges the flight loop reports ENGINE GAUGE READ FAILED.
+  local g = cfg.gauges
+  if g then
+    device(P, warnings, "Speedometer (main engine speed)", g.speedometer, TYPES.speedometer)
+    device(P, warnings, "Stressometer (main engine stress)", g.stressometer, TYPES.stressometer)
+  end
+  -- Bomb bays never block flight: missing relays are warnings.
+  local function relay_present(name)
     return P.isPresent(name) and has_type(P, name, TYPES.relay)
   end
-  if not relay_present(b.door_relay) then
-    warnings[#warnings + 1] = "Missing bomb door relay " .. b.relay_prefix .. b.door_relay .. ": drops refused"
-  end
   local missing = {}
-  for id = 13, 58 do
-    if not relay_present(id) then missing[#missing + 1] = id end
+  for _, bay in ipairs(cfg.bays) do
+    for _, d in ipairs(bay.doors or {}) do
+      if not relay_present(d.relay) then
+        warnings[#warnings + 1] = "Missing door relay " .. d.relay .. " (bay " .. tostring(bay.name) .. ")"
+      end
+    end
+    for _, s in ipairs(bay.slots or {}) do
+      for _, r in ipairs(s.relays) do
+        if not relay_present(r) then missing[#missing + 1] = r end
+      end
+    end
   end
   if #missing > 0 then
-    warnings[#warnings + 1] = "Missing bomb relays: " .. table.concat(missing, ",")
+    local shown = {}
+    for i = 1, math.min(8, #missing) do shown[i] = missing[i] end
+    warnings[#warnings + 1] = "Missing bomb relays: " .. table.concat(shown, ",")
+      .. (#missing > 8 and (" (+" .. (#missing - 8) .. " more)") or "")
   end
   return errors, warnings
 end
@@ -119,17 +149,46 @@ local function one_name_per_screen(P, names)
   return keep, dropped
 end
 
+-- A monitor's size in blocks, from its size in characters at its text
+-- scale (CC:Tweaked's ServerMonitor: a 0.3125-block border, characters 6/64
+-- by 9/64 of a block at scale 1). nil if the monitor does not answer.
+function M.monitor_blocks(m)
+  local ok, w, h = pcall(m.getSize)
+  local ok2, scale = pcall(m.getTextScale)
+  if not (ok and ok2 and w and h and scale) then return nil end
+  local border = 2 * (2 + 0.5) / 16
+  return math.floor(w * 6 * scale / 64 + border + 0.5), math.floor(h * 9 * scale / 64 + border + 0.5)
+end
+
 -- Returns errors, warnings, list of monitor names to use.
-function M.command(cfg, env)
+function M.command(cfg, env, role)
   local P = env.peripheral
   local errors, warnings = {}, {}
+  local modems = M.modems(P)
+  if role == "command" and #modems.wired + #modems.wireless == 0 then
+    errors[#errors + 1] = "No modem for the flight computer link (wired or wireless)"
+  end
   local names = {}
   local wanted = cfg.monitors or {}
   if #wanted == 0 then
+    local min = cfg.monitor_min_blocks
+    local small = {}
     for _, name in ipairs(P.getNames()) do
-      if has_type(P, name, "monitor") then names[#names + 1] = name end
+      if has_type(P, name, "monitor") then
+        local bw, bh
+        if min then bw, bh = M.monitor_blocks(P.wrap(name)) end
+        if min and not (bw and bw >= min[1] and bh >= min[2]) then
+          small[#small + 1] = name .. (bw and (" " .. bw .. "x" .. bh) or "")
+        else
+          names[#names + 1] = name
+        end
+      end
     end
     table.sort(names)
+    if #small > 0 then
+      table.sort(small)
+      warnings[#warnings + 1] = "Not MFDs (under " .. min[1] .. "x" .. min[2] .. " blocks): " .. table.concat(small, ", ")
+    end
   else
     for _, name in ipairs(wanted) do
       if P.isPresent(name) and has_type(P, name, "monitor") then

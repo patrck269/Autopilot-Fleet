@@ -1,3 +1,13 @@
+-- Bomb bays: which bombs a salvo drops, the interlocks, the doors and the
+-- trigger pulses. Pure logic on the bay list of the ship profile; the
+-- relays come in as a table relay name -> wrapped relay (nil when missing).
+--
+-- A ship has any number of bays. A bay has a list of door relays (or none:
+-- always ready) and a list of slots, one bomb each. A slot has one or more
+-- trigger relays and a position: x blocks toward starboard, y blocks toward
+-- the stern, from one fixed point of the hull shared by all bays. A slot's
+-- key is its first relay's name. Every relay of a slot (or of a bay's doors)
+-- is switched in the same call.
 local M = {}
 local SIDES = { "top", "bottom", "left", "right", "front", "back" }
 local DEFAULTS = {
@@ -6,30 +16,7 @@ local DEFAULTS = {
   door_settle = 1,
   door_close_delay = 10,
   bomb_pulse = 0.5,
-  door_open_signal = false, -- the door relay's output while the doors are open
 }
-
-M.LAYOUT = {}
-for row = 1, 21 do
-  M.LAYOUT[13 + row] = { 0, row }
-end
-M.LAYOUT[13] = { 0, 22 }
-M.LAYOUT[35] = { 0, 23 }
-for row = 1, 23 do
-  M.LAYOUT[59 - row] = { 1, row }
-end
-
-do
-  local count = 0
-  for id = 13, 58 do
-    assert(M.LAYOUT[id] ~= nil, "bomb layout missing id " .. id)
-    count = count + 1
-  end
-  for id in pairs(M.LAYOUT) do
-    assert(id >= 13 and id <= 58, "bomb layout has invalid id " .. tostring(id))
-  end
-  assert(count == 46, "bomb layout must contain 46 ids")
-end
 
 local function setting(cfg, name)
   if cfg ~= nil and cfg[name] ~= nil then
@@ -49,69 +36,145 @@ local function set_all(relay, value)
   end
 end
 
-function M.new()
-  return {
-    used = {},
-    size = 1,
-    doors_open = false,
-    opened_at = nil,
-    last_drop_at = nil,
-    pulse = nil,
-    close_at = nil,
-  }
+local function finite(v)
+  return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
-function M.available(b, relays)
-  local ids = {}
-  for id = 13, 58 do
-    if not b.used[id] and relay_ok(relays[id]) then
-      ids[#ids + 1] = id
+-- Index of the profile's bays (raises with the exact message on a bad
+-- profile): { bays = { { name, doors = { { relay, open_signal } }, slots = { n } } },
+-- slots = { { key, relays, bay, n, x, y } } in listing order, by_key,
+-- centre = { x, y } (mean slot position) }.
+function M.index(bays)
+  local idx = { bays = {}, slots = {}, by_key = {}, centre = { x = 0, y = 0 } }
+  local seen = {}
+  local function claim(relay)
+    if seen[relay] then error("bomb relay " .. relay .. " is listed twice", 0) end
+    seen[relay] = true
+  end
+  for bi, bay in ipairs(bays or {}) do
+    local name = tostring(bay.name or ("BAY" .. bi))
+    local entry = { name = name, doors = {}, slots = {} }
+    for di, d in ipairs(bay.doors or {}) do
+      if type(d) ~= "table" or type(d.relay) ~= "string" or type(d.open_signal) ~= "boolean" then
+        error("bomb bay " .. name .. ": door " .. di .. " needs relay and open_signal", 0)
+      end
+      claim(d.relay)
+      entry.doors[#entry.doors + 1] = { relay = d.relay, open_signal = d.open_signal }
+    end
+    for si, s in ipairs(bay.slots or {}) do
+      if type(s) ~= "table" or type(s.relays) ~= "table" or #s.relays == 0 or not finite(s.x) or not finite(s.y) then
+        error("bomb bay " .. name .. ": slot " .. si .. " needs relays, x and y", 0)
+      end
+      local relays = {}
+      for _, r in ipairs(s.relays) do
+        if type(r) ~= "string" then error("bomb bay " .. name .. ": slot " .. si .. " needs relays, x and y", 0) end
+        claim(r)
+        relays[#relays + 1] = r
+      end
+      local slot = { key = relays[1], relays = relays, bay = bi, n = #idx.slots + 1, x = s.x, y = s.y, kind = s.kind }
+      idx.slots[#idx.slots + 1] = slot
+      idx.by_key[slot.key] = slot
+      entry.slots[#entry.slots + 1] = slot.n
+    end
+    idx.bays[bi] = entry
+  end
+  if #idx.slots > 0 then
+    local sx, sy = 0, 0
+    for _, s in ipairs(idx.slots) do sx, sy = sx + s.x, sy + s.y end
+    idx.centre = { x = sx / #idx.slots, y = sy / #idx.slots }
+  end
+  return idx
+end
+
+-- Bay number of name (case-insensitive), or nil.
+function M.find_bay(idx, name)
+  if name == nil then return nil end
+  local want = tostring(name):upper()
+  for i, bay in ipairs(idx.bays) do
+    if bay.name:upper() == want then return i end
+  end
+  return nil
+end
+
+function M.new(idx)
+  local b = {
+    used = {},          -- slot key -> true
+    size = 1,
+    doors = {},         -- per bay: { open, opened_at, close_at }
+    last_drop_at = nil,
+    pulse = nil,        -- { keys, bays, ends_at }
+  }
+  for i in ipairs(idx.bays) do b.doors[i] = { open = false } end
+  return b
+end
+
+-- Every relay of a slot present?
+function M.slot_present(slot, relays)
+  for _, r in ipairs(slot.relays) do
+    if not relay_ok(relays[r]) then return false end
+  end
+  return true
+end
+
+-- Every door relay of bay i present? A bay without doors has none missing.
+function M.doors_present(idx, i, relays)
+  for _, d in ipairs(idx.bays[i].doors) do
+    if not relay_ok(relays[d.relay]) then return false end
+  end
+  return true
+end
+
+-- Keys of unused slots whose relays are all present, in listing order,
+-- optionally only of the bays in only (set of bay numbers).
+function M.available(b, idx, relays, only)
+  local keys = {}
+  for _, s in ipairs(idx.slots) do
+    if (only == nil or only[s.bay]) and not b.used[s.key] and M.slot_present(s, relays) then
+      keys[#keys + 1] = s.key
     end
   end
-  return ids
+  return keys
 end
 
-local function distance_squared(a, b)
-  local ac, ar = M.LAYOUT[a][1], M.LAYOUT[a][2]
-  local bc, br = M.LAYOUT[b][1], M.LAYOUT[b][2]
-  local dc, dr = ac - bc, ar - br
-  return dc * dc + dr * dr
+local function distance_squared(idx, a, b)
+  local sa, sb = idx.by_key[a], idx.by_key[b]
+  local dx, dy = sa.x - sb.x, sa.y - sb.y
+  return dx * dx + dy * dy
 end
 
-local function sorted_copy(values)
+local function by_order(idx, keys)
   local copy = {}
-  for i, value in ipairs(values) do copy[i] = value end
-  table.sort(copy)
+  for i, k in ipairs(keys) do copy[i] = k end
+  table.sort(copy, function(a, b) return idx.by_key[a].n < idx.by_key[b].n end)
   return copy
 end
 
-local function score(ids, picks)
+local function score(idx, keys, picks)
   local min_pair = math.huge
   if #picks > 1 then
     for i = 1, #picks - 1 do
       for j = i + 1, #picks do
-        min_pair = math.min(min_pair, distance_squared(picks[i], picks[j]))
+        min_pair = math.min(min_pair, distance_squared(idx, picks[i], picks[j]))
       end
     end
   end
-
   local picked = {}
-  for _, id in ipairs(picks) do picked[id] = true end
-  local col_sum, row_sum, remaining = 0, 0, 0
-  for _, id in ipairs(ids) do
-    if not picked[id] then
-      col_sum = col_sum + M.LAYOUT[id][1]
-      row_sum = row_sum + M.LAYOUT[id][2]
-      remaining = remaining + 1
+  for _, k in ipairs(picks) do picked[k] = true end
+  local sx, sy, remaining = 0, 0, 0
+  for _, k in ipairs(keys) do
+    if not picked[k] then
+      local s = idx.by_key[k]
+      sx, sy, remaining = sx + s.x, sy + s.y, remaining + 1
     end
   end
   local balance = 0
   if remaining > 0 then
-    local dc = col_sum / remaining - 0.5
-    local dr = row_sum / remaining - 12
-    balance = math.sqrt(dc * dc + dr * dr)
+    local dx, dy = sx / remaining - idx.centre.x, sy / remaining - idx.centre.y
+    balance = math.sqrt(dx * dx + dy * dy)
   end
-  return { -min_pair, balance, sorted_copy(picks) }
+  local order = {}
+  for i, k in ipairs(by_order(idx, picks)) do order[i] = idx.by_key[k].n end
+  return { -min_pair, balance, order }
 end
 
 local function score_less(a, b)
@@ -126,32 +189,35 @@ local function score_less(a, b)
   return false
 end
 
-function M.select(ids, size)
-  ids = sorted_copy(ids)
-  if #ids == 0 then
+-- The bombs of one salvo of size (a number or "all") from keys: the picks
+-- as far apart as possible (largest smallest pair distance), then leaving
+-- the remaining bombs' centre closest to the hull's bomb centre, then the
+-- lowest slots. Returns keys in listing order, or nil, reason.
+function M.select(idx, keys, size)
+  keys = by_order(idx, keys)
+  if #keys == 0 then
     return nil, "no bombs left"
   end
   if size == "all" then
-    return ids
+    return keys
   end
-  if #ids < size then
-    return nil, "only " .. #ids .. " left"
+  if #keys < size then
+    return nil, "only " .. #keys .. " left"
   end
-
   local best, best_score
-  for _, seed in ipairs(ids) do
+  for _, seed in ipairs(keys) do
     local picks = { seed }
     local chosen = { [seed] = true }
     while #picks < size do
       local farthest, farthest_distance
-      for _, candidate in ipairs(ids) do
+      for _, candidate in ipairs(keys) do
         if not chosen[candidate] then
           local nearest = math.huge
           for _, pick in ipairs(picks) do
-            nearest = math.min(nearest, distance_squared(candidate, pick))
+            nearest = math.min(nearest, distance_squared(idx, candidate, pick))
           end
           if farthest == nil or nearest > farthest_distance
-              or (nearest == farthest_distance and candidate < farthest) then
+              or (nearest == farthest_distance and idx.by_key[candidate].n < idx.by_key[farthest].n) then
             farthest = candidate
             farthest_distance = nearest
           end
@@ -160,29 +226,53 @@ function M.select(ids, size)
       picks[#picks + 1] = farthest
       chosen[farthest] = true
     end
-    local candidate_score = score(ids, picks)
+    local candidate_score = score(idx, keys, picks)
     if score_less(candidate_score, best_score) then
-      best = candidate_score[3]
+      best = by_order(idx, picks)
       best_score = candidate_score
     end
   end
   return best
 end
 
-function M.check(b, now, altitude, door_present, cfg)
-  if b.pulse ~= nil then
-    return "drop in progress"
-  end
-  if not door_present then
+-- Why bay i cannot drop now (doors), or nil when it can.
+function M.bay_reason(b, idx, i, now, relays, cfg)
+  if #idx.bays[i].doors == 0 then return nil end
+  if not M.doors_present(idx, i, relays) then
     return "doors relay missing"
   end
-  if not b.doors_open then
+  local d = b.doors[i]
+  if not d.open then
     return "doors closed"
   end
-  local remaining = setting(cfg, "door_settle") - (now - b.opened_at)
+  local remaining = setting(cfg, "door_settle") - (now - d.opened_at)
   if remaining > 0 then
     return "doors opening " .. math.ceil(remaining) .. "s"
   end
+  return nil
+end
+
+-- Why a drop cannot start now, or nil and the set of ready bays. bay: a
+-- bay number (only that bay), or nil (every ready bay).
+function M.check(b, now, altitude, idx, relays, cfg, bay)
+  if b.pulse ~= nil then
+    return "drop in progress"
+  end
+  if #idx.bays == 0 then
+    return "no bomb bay on this ship"
+  end
+  local ready, first_reason = {}, nil
+  for i in ipairs(idx.bays) do
+    if bay == nil or bay == i then
+      local why = M.bay_reason(b, idx, i, now, relays, cfg)
+      if why then
+        first_reason = first_reason or why
+      else
+        ready[i] = true
+      end
+    end
+  end
+  if next(ready) == nil then return first_reason or "no bomb bay ready" end
   if type(altitude) ~= "number" then
     return "no altitude"
   end
@@ -191,74 +281,104 @@ function M.check(b, now, altitude, door_present, cfg)
     return "below " .. minimum .. " (Y " .. math.floor(altitude) .. ")"
   end
   if b.last_drop_at ~= nil then
-    remaining = setting(cfg, "bomb_min_interval") - (now - b.last_drop_at)
+    local remaining = setting(cfg, "bomb_min_interval") - (now - b.last_drop_at)
     if remaining > 0 then
       return "wait " .. math.ceil(remaining) .. "s"
     end
   end
-  return nil
+  return nil, ready
 end
 
-function M.drop(b, now, altitude, relays, cfg, before_fire)
-  local reason = M.check(b, now, altitude, relay_ok(relays[cfg.door_relay]), cfg)
+-- Drop one salvo from the ready bays (or bay). before_fire(keys) runs
+-- before any trigger turns on (to save the used bombs first). Returns the
+-- keys dropped, or nil, reason.
+function M.drop(b, now, altitude, idx, relays, cfg, bay, before_fire)
+  local reason, ready = M.check(b, now, altitude, idx, relays, cfg, bay)
   if reason ~= nil then return nil, reason end
-  local ids, select_reason = M.select(M.available(b, relays), b.size)
-  if ids == nil then return nil, select_reason end
-  for _, id in ipairs(ids) do b.used[id] = true end
-  b.pulse = { ids = ids, ends_at = now + cfg.bomb_pulse }
+  local keys, select_reason = M.select(idx, M.available(b, idx, relays, ready), b.size)
+  if keys == nil then return nil, select_reason end
+  local bays = {}
+  for _, k in ipairs(keys) do
+    b.used[k] = true
+    bays[idx.by_key[k].bay] = true
+  end
+  b.pulse = { keys = keys, bays = bays, ends_at = now + setting(cfg, "bomb_pulse") }
   b.last_drop_at = now
-  b.close_at = nil
-  if before_fire ~= nil then before_fire(ids) end
-  for _, id in ipairs(ids) do set_all(relays[id], true) end
-  return ids
+  for i in pairs(bays) do b.doors[i].close_at = nil end
+  if before_fire ~= nil then before_fire(keys) end
+  for _, k in ipairs(keys) do
+    for _, r in ipairs(idx.by_key[k].relays) do set_all(relays[r], true) end
+  end
+  return keys
 end
 
--- The door relay holds door_open_signal while the doors are open and the
--- opposite while they are closed (on this ship a redstone signal closes them).
-function M.door_signal(cfg, open)
-  local open_signal = setting(cfg, "door_open_signal")
-  if open then return open_signal end
-  return not open_signal
+-- Switch every door relay of bay i to open or closed at once (each relay to
+-- its own open_signal, or the opposite).
+local function set_doors(idx, i, relays, open)
+  for _, d in ipairs(idx.bays[i].doors) do
+    local value = d.open_signal
+    if not open then value = not value end
+    set_all(relays[d.relay], value)
+  end
 end
 
-function M.open_doors(b, now, door, cfg)
-  set_all(door, M.door_signal(cfg, true))
-  if not b.doors_open then b.opened_at = now end
-  b.doors_open = true
+function M.open_doors(b, now, idx, i, relays)
+  set_doors(idx, i, relays, true)
+  local d = b.doors[i]
+  if not d.open then d.opened_at = now end
+  d.open = true
 end
 
-function M.close_doors(b, door, cfg)
+function M.close_doors(b, idx, i, relays)
   if b.pulse ~= nil then return nil, "drop in progress" end
-  set_all(door, M.door_signal(cfg, false))
-  b.doors_open = false
-  b.opened_at = nil
-  b.close_at = nil
+  set_doors(idx, i, relays, false)
+  local d = b.doors[i]
+  d.open, d.opened_at, d.close_at = false, nil, nil
   return true
 end
 
-function M.update(b, now, relays, door, cfg)
+-- Ends the trigger pulse and closes the doors door_close_delay s after it.
+function M.update(b, now, idx, relays, cfg)
   if b.pulse ~= nil and now >= b.pulse.ends_at then
-    for _, id in ipairs(b.pulse.ids) do set_all(relays[id], false) end
+    for _, k in ipairs(b.pulse.keys) do
+      for _, r in ipairs(idx.by_key[k].relays) do set_all(relays[r], false) end
+    end
+    for i in pairs(b.pulse.bays) do
+      if #idx.bays[i].doors > 0 and b.doors[i].open then
+        b.doors[i].close_at = now + setting(cfg, "door_close_delay")
+      end
+    end
     b.pulse = nil
-    b.close_at = now + cfg.door_close_delay
   end
-  if b.close_at ~= nil and b.pulse == nil and now >= b.close_at then
-    M.close_doors(b, door, cfg)
+  if b.pulse == nil then
+    for i, d in ipairs(b.doors) do
+      if d.close_at ~= nil and now >= d.close_at then M.close_doors(b, idx, i, relays) end
+    end
   end
 end
 
-function M.deadline(b)
-  local deadline = b.pulse ~= nil and b.pulse.ends_at or nil
-  if b.close_at ~= nil and (deadline == nil or b.close_at < deadline) then
-    deadline = b.close_at
-  end
-  return deadline
-end
-
-function M.reload(b)
+-- Mark the bombs of bay (or of every bay) loaded again.
+function M.reload(b, idx, bay)
   if b.pulse ~= nil then return nil, "drop in progress" end
-  b.used = {}
+  for _, s in ipairs(idx.slots) do
+    if bay == nil or s.bay == bay then b.used[s.key] = nil end
+  end
   return true
 end
+
+-- Every relay a bay switches (doors and triggers), for the start-up check.
+function M.relay_names(idx)
+  local names = {}
+  for _, bay in ipairs(idx.bays) do
+    for _, d in ipairs(bay.doors) do names[#names + 1] = d.relay end
+  end
+  for _, s in ipairs(idx.slots) do
+    for _, r in ipairs(s.relays) do names[#names + 1] = r end
+  end
+  return names
+end
+
+M.set_doors = set_doors
+M.set_all = set_all
 
 return M

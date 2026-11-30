@@ -4,7 +4,7 @@ package.path = "./?.lua;" .. package.path
 local A = require("tests.assert")
 local cmdline = require("ap.cmdline")
 local nav = require("ap.nav")
-local cfg = dofile("ap/config.lua")
+local cfg = dofile("tests/cfg.lua")("bomber")
 
 local cmd = cmdline.parse("goto 10 20")
 A.eq(cmd.c, "goto", "goto with coordinates")

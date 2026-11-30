@@ -1,0 +1,610 @@
+-- Runs inside CraftOS-PC (see tests/cc/run.py). Installs fake Create
+-- controllers, gauges, a wired modem and four monitors into the real CC
+-- peripheral API, flies tests/world.lua in a coroutine, starts the real
+-- /ap_start.lua (the repo's startup.lua) and drives the MFDs through
+-- monitor_touch events and the terminal through char/key events.
+-- Writes /report.txt and shuts the computer down.
+package.path = "/?.lua;/?/init.lua;" .. package.path
+
+local scenario = "both"
+if fs.exists("/scenario.txt") then
+  local h = fs.open("/scenario.txt", "r")
+  scenario = h.readAll():gsub("%s", "")
+  h.close()
+end
+
+-- Use every attached monitor (monitors = {}), as an in-game install does,
+-- so a monitor reached under two names is seen twice.
+do
+  local h = fs.open("/ap_ship.lua", "r")
+  local text = h.readAll()
+  h.close()
+  local patched, n = text:gsub("monitors = %b{}", "monitors = {}", 1)
+  assert(n == 1, "monitors line not found in /ap_ship.lua")
+  h = fs.open("/ap_ship.lua", "w")
+  h.write(patched)
+  h.close()
+end
+
+local cfg = require("ap.config")
+local W = dofile("/tests/world.lua")
+if scenario == "nav" or scenario == "fault" then
+  -- NAV needs a confirmed bow axis: start from a saved calibration.
+  local h = fs.open("/ap_cal.dat", "w")
+  h.write(textutils.serialize({ k = cfg.gravity / (W.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } }))
+  h.close()
+end
+local mfd = require("ap.mfd")
+local w = W.new(cfg.actuators, { hover_rpm_sea = 900 }, cfg.gravity)
+_G.ship = w.ship
+_G.aero = w.aero
+
+-- Log every controller write with the score after it.
+local write_log = {}
+for id, dev in pairs(w.devices) do
+  local set = dev.setTargetSpeed
+  dev.setTargetSpeed = function(v)
+    set(v)
+    write_log[#write_log + 1] = { os.clock(), id, v, w.flick[id] }
+  end
+end
+
+local report = {}
+local failures = 0
+local function check(cond, label, detail)
+  if not cond then failures = failures + 1 end
+  report[#report + 1] = (cond and "ok    " or "FAIL  ") .. label .. (detail and ("  (" .. tostring(detail) .. ")") or "")
+end
+
+-- Fake monitor: records text written by blit/write.
+local monitors = {}
+local function fake_monitor(name, mw, mh)
+  local m = { rows = {}, x = 1, y = 1 }
+  local function blank()
+    for y = 1, mh do m.rows[y] = string.rep(" ", mw) end
+  end
+  blank()
+  local function put(text)
+    local row = m.rows[m.y]
+    if not row then return end
+    local before = row:sub(1, m.x - 1)
+    local after = row:sub(m.x + #text)
+    m.rows[m.y] = (before .. text .. after):sub(1, mw)
+    m.x = m.x + #text
+  end
+  m.obj = {
+    setTextScale = function() end, getTextScale = function() return 0.5 end,
+    getSize = function() return mw, mh end,
+    setBackgroundColor = function() end, setTextColor = function() end,
+    setBackgroundColour = function() end, setTextColour = function() end,
+    clear = blank, setCursorBlink = function() end,
+    setCursorPos = function(x, y) m.x, m.y = x, y end,
+    getCursorPos = function() return m.x, m.y end,
+    write = function(t) put(tostring(t)) end,
+    blit = function(t) put(t) end,
+    isColor = function() return true end, isColour = function() return true end,
+  }
+  m.w, m.h = mw, mh
+  monitors[name] = m
+  return m
+end
+fake_monitor("monitor_4", 57, 24)
+fake_monitor("monitor_5", 57, 24)
+fake_monitor("monitor_6", 36, 24)
+fake_monitor("monitor_7", 36, 24)
+
+local function screen(name)
+  return table.concat(monitors[name].rows, "\n")
+end
+local function shows(name, text)
+  return screen(name):find(text, 1, true) ~= nil
+end
+
+local transmitted = 0
+local opened = {}
+local modem = {
+  isWireless = function() return false end,
+  open = function(ch) opened[ch] = true end,
+  close = function(ch) opened[ch] = nil end,
+  isOpen = function(ch) return opened[ch] == true end,
+  closeAll = function() opened = {} end,
+  transmit = function() transmitted = transmitted + 1 end,
+  getNamesRemote = function() return {} end,
+}
+
+local fake = {}
+for id, c in pairs(cfg.actuators) do
+  fake[c.name] = { "Create_RotationSpeedController", w.devices[id] }
+end
+fake[cfg.speedometer] = { "Create_Speedometer", { getSpeed = function() return 256 end } }
+fake[cfg.stressometer] = { "Create_Stressometer", {
+  getStress = function() return 120000 end, getStressCapacity = function() return 479231 end } }
+fake.back = { "modem", modem }
+for name, m in pairs(monitors) do fake[name] = { "monitor", m.obj } end
+-- monitor_4 also reached under a second name, like a monitor touching the
+-- computer that is also wired to a modem: it must carry one MFD, not two.
+fake.monitor_9 = { "monitor", monitors.monitor_4.obj }
+
+local held_back = {}
+if scenario == "missing" then
+  held_back[cfg.actuators.lift.name] = true
+  held_back.back = true -- the wired modem
+end
+if scenario == "fault" then
+  held_back[cfg.actuators.lift.name] = true
+end
+
+local function visible(name)
+  return fake[name] ~= nil and not held_back[name]
+end
+peripheral.getNames = function()
+  local list = {}
+  for name in pairs(fake) do if visible(name) then list[#list + 1] = name end end
+  table.sort(list)
+  return list
+end
+peripheral.isPresent = function(name) return visible(name) end
+peripheral.getType = function(name)
+  if visible(name) then return fake[name][1] end
+  return nil
+end
+peripheral.hasType = function(name, t)
+  if not visible(name) then return nil end
+  return fake[name][1] == t
+end
+peripheral.wrap = function(name)
+  if visible(name) then return fake[name][2] end
+  return nil
+end
+peripheral.call = function(name, method, ...)
+  if not visible(name) then error("No peripheral attached: " .. tostring(name)) end
+  return fake[name][2][method](...)
+end
+
+-- Press the centre of an OSB, or a content point, on a monitor.
+local function press(name, pos)
+  local m = monitors[name]
+  local r = mfd.layout(m.w, m.h).osb[pos]
+  os.queueEvent("monitor_touch", name, r.x + math.floor(r.w / 2), r.y + math.floor(r.h / 2))
+  sleep(0.3)
+end
+
+local function type_line(text)
+  for i = 1, #text do
+    os.queueEvent("char", text:sub(i, i))
+  end
+  os.queueEvent("key", keys.enter, false)
+  sleep(0.5)
+end
+
+-- Keypad digits on the UFC page (same grid as ap/pages.lua).
+local KEYS = { { "7", "8", "9" }, { "4", "5", "6" }, { "1", "2", "3" }, { "-", "0", "." } }
+local function keypad(name, digits)
+  local m = monitors[name]
+  local a = mfd.layout(m.w, m.h).content
+  local top = a.y + 3
+  local kh = math.max(1, math.floor((a.y + a.h - top) / 4) - 1)
+  local kw = math.max(3, math.floor(a.w / 3) - 1)
+  for i = 1, #digits do
+    local d = digits:sub(i, i)
+    for r, row in ipairs(KEYS) do
+      for col, k in ipairs(row) do
+        if k == d then
+          os.queueEvent("monitor_touch", name, a.x + (col - 1) * (kw + 1) + 1, top + (r - 1) * (kh + 1))
+          sleep(0.2)
+        end
+      end
+    end
+  end
+end
+
+-- In game os.clock() counts server ticks, so Create's flicker decay and the
+-- autopilot's pacing share one clock. CraftOS-PC's os.clock is wall time, so
+-- the world steps once per 0.05 s of os.clock (catching up after a stall)
+-- instead of once per wake-up.
+local steps, start_clock = 0, os.clock()
+local function physics()
+  while true do
+    sleep(0.05)
+    local due = math.floor((os.clock() - start_clock) / 0.05)
+    while steps < due do
+      w.step(0.05)
+      steps = steps + 1
+    end
+  end
+end
+
+local function dump(title)
+  report[#report + 1] = "---- " .. title
+  for _, name in ipairs({ "monitor_4", "monitor_5", "monitor_6", "monitor_7" }) do
+    report[#report + 1] = "[" .. name .. "]"
+    report[#report + 1] = screen(name)
+  end
+end
+
+local function both_script()
+  sleep(2)
+  check(shows("monitor_4", "PFD") and shows("monitor_4", "MENU") and shows("monitor_4", "SWAP"),
+    "monitor_4 shows PFD with MENU/SWAP buttons")
+  check(shows("monitor_5", "HSI"), "monitor_5 shows HSI")
+  check(shows("monitor_6", "ENGINE"), "monitor_6 shows ENG")
+  check(shows("monitor_7", "SYSTEM"), "monitor_7 shows SYS")
+  check(shows("monitor_6", "MAIN ENGINE 256 RPM"), "speedometer reading on ENG")
+  check(not shows("monitor_4", "AUTOPILOT"), "monitor_4 reached under two names carries one MFD")
+  check(shows("monitor_7", "monitor_9"), "the second name is reported on SYS")
+  dump("boot")
+
+  press("monitor_4", "B5") -- SWAP 4 <-> 5
+  check(shows("monitor_4", "HSI") and shows("monitor_5", "PFD"), "SWAP exchanges monitor_4 and monitor_5")
+
+  press("monitor_6", "B1") -- MENU
+  check(shows("monitor_6", "FORMAT MENU"), "MENU opens the format menu")
+  press("monitor_6", "T1") -- first page in the list: PFD (shown on monitor_5)
+  check(shows("monitor_6", "PFD") and shows("monitor_5", "ENGINE"),
+    "choosing PFD moves it to monitor_6 and sends ENG to monitor_5")
+
+  press("monitor_4", "B3") -- monitor_4 now holds display 2's formats: HSI, AP, CAL
+  check(shows("monitor_4", "AUTOPILOT"), "format button B3 shows AP on monitor_4")
+
+  press("monitor_7", "B3") -- SYS, UFC, CAL -> UFC
+  check(shows("monitor_7", "KEYPAD"), "monitor_7 shows the keypad")
+  keypad("monitor_7", "120")
+  check(shows("monitor_7", "> 120_"), "keypad scratchpad reads 120", screen("monitor_7"):match("> [^\n]*"))
+  press("monitor_7", "L1") -- ALT SET
+  sleep(0.6)
+  check(shows("monitor_4", "TGT   120"), "ALT SET from the keypad reaches the flight computer")
+
+  press("monitor_4", "T1") -- HOVR
+  sleep(1)
+  check(shows("monitor_4", " HOVER "), "HOVR engages HOVER")
+  local t0 = os.clock()
+  local reached
+  while os.clock() - t0 < 70 do
+    if math.abs(w.y - 120) < 1 and math.abs(w.vy) < 0.3 then reached = os.clock() - t0 break end
+    sleep(0.5)
+  end
+  check(reached ~= nil, "ship lifts off and holds Y 120", string.format("y %.2f after %s s", w.y, tostring(reached)))
+  sleep(5)
+  -- Altitude is held closed-loop within 1 block.
+  local band = 1.0
+  check(math.abs(w.y - 120) < band, "still at 120 five seconds later (within the hold band)", string.format("y %.2f", w.y))
+
+  type_line("brg 90")
+  type_line("spd 20")
+  check(shows("monitor_4", "TGT   090") and shows("monitor_4", "TGT    20"),
+    "terminal commands set bearing 90 and speed 20")
+  press("monitor_4", "T2") -- CRZ
+  sleep(50) -- a 90 deg turn at the station-keeping turn rate, plus the speed ramp
+  local hdg_err = math.abs(((w.psi - 90 + 180) % 360) - 180)
+  local speed = math.sqrt(w.vx * w.vx + w.vz * w.vz)
+  check(hdg_err < 2, "CRUISE turns to bearing 90", string.format("hdg %.2f", w.psi))
+  check(math.abs(speed - 20) < 1.5, "CRUISE holds 20 m/s", string.format("%.2f", speed))
+  check(math.abs(w.y - 120) < 2, "CRUISE holds altitude", string.format("y %.2f", w.y))
+  dump("cruise")
+
+  press("monitor_7", "B2") -- SYS
+  press("monitor_7", "T3") -- DEBUG (arm)
+  check(shows("monitor_7", "CONF") and not shows("monitor_4", " DEBUG "), "first DEBUG press only arms")
+  press("monitor_7", "T3") -- confirm
+  sleep(6) -- the elevation steps down to 15 RPM through the write budget
+  local all15 = true
+  for _, v in pairs(w.cmd) do if v ~= 15 then all15 = false end end
+  check(all15, "confirmed DEBUG puts every controller at +15 RPM")
+  check(shows("monitor_4", " DEBUG "), "mode shows DEBUG")
+  press("monitor_7", "T5") -- KILL (arm)
+  check(shows("monitor_7", "CONF"), "first KILL press arms the confirm")
+  press("monitor_7", "T5") -- confirm
+  sleep(1)
+  local all_zero = true
+  for _, v in pairs(w.cmd) do if v ~= 0 then all_zero = false end end
+  check(all_zero, "confirmed KILL zeroes every controller")
+  check(shows("monitor_4", " KILL "), "mode shows KILL")
+  local worst, worst_id = 0, nil
+  for id, v in pairs(w.peak) do if v > worst then worst, worst_id = v, id end end
+  -- The budget keeps every controller at or under 50; KILL bypasses it with up
+  -- to six zero writes (+60), so the worst case is 110, under Create's 128.
+  check(worst <= 110, "flicker score stayed under Create's 128", tostring(worst) .. " on " .. tostring(worst_id))
+  if worst > 110 then
+    for _, e in ipairs(write_log) do
+      if e[2] == worst_id then report[#report + 1] = string.format("  t=%.2f %s %d score %d", e[1], e[2], e[3], e[4]) end
+    end
+    report[#report + 1] = string.format("  physics steps %d in %.1f s", steps, os.clock() - start_clock)
+  end
+  check(fs.exists("/ap_mfd.dat"), "MFD layout saved")
+  dump("after kill")
+end
+
+-- The command center draws into this window, so the terminal can be read.
+local tw, th = term.getSize()
+local twin = window.create(term.current(), 1, 1, tw, th)
+term.redirect(twin)
+local function term_text()
+  local rows = {}
+  for y = 1, th do rows[y] = (twin.getLine(y)) end
+  return table.concat(rows, "\n")
+end
+local function term_shows(text)
+  return term_text():find(text, 1, true) ~= nil
+end
+
+-- Wait up to seconds for cond() to hold; returns the time it took or nil.
+local function wait_for(cond, seconds)
+  local t0 = os.clock()
+  while os.clock() - t0 < seconds do
+    if cond() then return os.clock() - t0 end
+    sleep(0.25)
+  end
+  return nil
+end
+
+local function missing_script()
+  sleep(3)
+  local function either(text) return shows("monitor_4", text) or shows("monitor_5", text) end
+  check(either("START-UP FAILED"), "monitors show the flight start-up failure")
+  check(either("No wired modem"), "the missing wired modem is reported")
+  check(not either("Missing RSC16 ELEV"), "a missing controller does not stop the start-up")
+  check(w.writes == 0, "nothing is written to the controllers", w.writes)
+  dump("missing")
+  held_back.back = nil
+  os.queueEvent("peripheral", "back")
+  local lost = "MISSING " .. cfg.actuators.lift.label
+  check(wait_for(function() return term_shows(lost) end, 5) ~= nil,
+    "with the modem attached the flight loop starts and reports " .. lost, term_text())
+  check(shows("monitor_4", "PFD") and not shows("monitor_4", "START-UP FAILED"),
+    "the monitors show the PFD")
+  dump("modem attached")
+  held_back = {}
+  os.queueEvent("peripheral", cfg.actuators.lift.name)
+  check(wait_for(function() return not term_shows(lost) end, 5) ~= nil,
+    "after attaching the controller " .. lost .. " is gone", term_text())
+  dump("attached")
+end
+
+local function wait_y(target, seconds)
+  local t0 = os.clock()
+  while os.clock() - t0 < seconds do
+    if math.abs(w.y - target) < 1 and math.abs(w.vy) < 0.3 then return os.clock() - t0 end
+    sleep(0.5)
+  end
+  return nil
+end
+
+-- Flight computer alone: terminal commands, rednet status out, rednet
+-- commands in (and commands for another ship ignored).
+local function flight_script()
+  sleep(2)
+  check(transmitted > 0, "status is broadcast over the wired modem", transmitted)
+  check(not shows("monitor_4", "PFD"), "flight role leaves the monitors alone")
+  type_line("alt 90")
+  type_line("hover")
+  local t = wait_y(90, 60)
+  check(t ~= nil, "typed 'alt 90' + 'hover' climbs to and holds 90", string.format("y %.2f", w.y))
+  local sent = transmitted
+  os.queueEvent("rednet_message", 42, { ap = "cmd", c = "alt", v = 100, ship = 7, seq = 1 }, cfg.protocol)
+  sleep(0.5)
+  check(transmitted > sent, "a rednet command gets a reply")
+  t = wait_y(100, 40)
+  check(t ~= nil, "rednet 'alt 100' from this ship's command center is flown", string.format("y %.2f", w.y))
+  os.queueEvent("rednet_message", 43, { ap = "cmd", c = "alt", v = 200, ship = 99, seq = 1 }, cfg.protocol)
+  sleep(5)
+  check(math.abs(w.y - 100) < 1.5, "a command for another ship is ignored", string.format("y %.2f", w.y))
+
+  -- A second flight computer (#3, lower ID) on the same ship: this one stops
+  -- writing; when #3 goes quiet, it takes over again.
+  check(os.getComputerID() == 5, "harness runs as computer 5", os.getComputerID())
+  for _ = 1, 3 do
+    os.queueEvent("rednet_message", 3, { ap = "status", ship = 7 }, cfg.protocol)
+    sleep(0.5)
+  end
+  local before = w.writes
+  type_line("alt 115")
+  for _ = 1, 6 do
+    os.queueEvent("rednet_message", 3, { ap = "status", ship = 7 }, cfg.protocol)
+    sleep(0.5)
+  end
+  check(w.writes == before, "locked while a lower-ID flight computer is active", (w.writes - before) .. " writes")
+  t = wait_y(115, 40)
+  check(t ~= nil, "takes over again once it goes quiet", string.format("y %.2f", w.y))
+end
+
+-- NAV from a saved calibration: goto, the NAV and DOCK pages, the flight
+-- recorder and the host inbox.
+local function nav_script()
+  sleep(2)
+  type_line("alt 200")
+  type_line("hover")
+  local reached = wait_y(200, 90)
+  check(reached ~= nil, "lifts off and holds Y 200", string.format("y %.2f", w.y))
+  type_line("wp save home")
+  check(fs.exists("/ap_nav.dat"), "wp save writes /ap_nav.dat")
+  local tx, tz = math.floor(w.x + 40 + 0.5), math.floor(w.z + 0.5)
+  type_line(string.format("goto %d %d 200 90", tx, tz))
+  press("monitor_7", "B1") -- MENU
+  press("monitor_7", "T4") -- the fourth page: NAV
+  check(shows("monitor_7", "LEG 1/1"), "MENU -> NAV shows the active leg")
+  -- Up to the transit floor (min_transit_alt), 40 blocks east, back down to 200.
+  local t0, arrived, top = os.clock(), nil, 0
+  while os.clock() - t0 < 300 do
+    top = math.max(top, w.y)
+    if shows("monitor_7", "ARRIVED") then arrived = os.clock() - t0; break end
+    sleep(0.5)
+  end
+  check(arrived ~= nil, "NAV page shows ARRIVED within 300 s", tostring(arrived))
+  check(top >= cfg.nav.min_transit_alt - 2, "climbed to the transit floor on the way", string.format("top %.1f", top))
+  local d = math.sqrt((w.x - tx) ^ 2 + (w.z - tz) ^ 2)
+  local herr = math.abs(((w.psi - 90 + 180) % 360) - 180)
+  check(d <= 2, "holds within 2 blocks of the point", string.format("%.2f blocks", d))
+  check(herr <= cfg.heading.hover_deadzone + 0.5, "points at bearing 90", string.format("hdg %.2f", w.psi))
+  check(math.abs(w.y - 200) < 1.5, "at Y 200", string.format("y %.2f", w.y))
+  dump("nav arrived")
+
+  type_line("rec on")
+  sleep(3)
+  type_line("rec off")
+  local rows, header = 0, nil
+  if fs.exists("/ap_rec.csv") then
+    local h = fs.open("/ap_rec.csv", "r")
+    header = h.readLine()
+    while h.readLine() do rows = rows + 1 end
+    h.close()
+  end
+  check(header == require("ap.recorder").header(require("ap.layout").of(cfg)), "recording has the CSV header", tostring(header))
+  check(rows >= 10, "3 s of recording holds at least 10 rows", rows .. " rows")
+
+  -- DOCK page: STEP 5, then STBD 5. Facing east, starboard is +Z.
+  press("monitor_7", "B1") -- MENU
+  press("monitor_7", "T5") -- the fifth page: DOCK
+  sleep(0.5)
+  check(shows("monitor_7", "NAV HOLD ARRIVED"), "MENU -> DOCK shows the NAV hold it moves from")
+  press("monitor_7", "T3") -- STEP 5
+  check(shows("monitor_7", "STEP 5 blocks"), "STEP 5 is selected")
+  press("monitor_7", "L4") -- STBD 5
+  sleep(1)
+  check(shows("monitor_7", "dock stbd 5") and shows("monitor_7", "DOCK HOLD"), "STBD 5 is accepted and becomes a dock hold",
+    screen("monitor_7"):match("dock[^\n]*"))
+  sleep(40)
+  local dd = math.sqrt((w.x - tx) ^ 2 + (w.z - (tz + 5)) ^ 2)
+  check(dd <= 2, "the ship holds 5 blocks to starboard", string.format("%.2f blocks off", dd))
+  dump("dock stbd 5")
+
+  -- Host inbox: a command file written from outside is run and answered.
+  local h = fs.open("/ap_host.in", "w")
+  h.write("wp list\ngoto 10\n")
+  h.close()
+  sleep(2.5)
+  local log = ""
+  if fs.exists("/ap_host.log") then
+    local lh = fs.open("/ap_host.log", "r")
+    log = lh.readAll()
+    lh.close()
+  end
+  check(not fs.exists("/ap_host.in") and log:find("wp list -> OK waypoints: home", 1, true) ~= nil
+    and log:find("goto 10 -> REJECTED goto X Z", 1, true) ~= nil, "host inbox commands are run and answered", log)
+  check(fs.exists("/ap_host.status"), "host inbox keeps a status snapshot")
+end
+
+-- Faults: a controller missing at boot, telemetry and monitor failures,
+-- monitors detached, and rednet commands without this ship's ID.
+local function fault_script()
+  local lift = cfg.actuators.lift.name
+  local function present_at(v)
+    for id, x in pairs(w.cmd) do
+      if id ~= "lift" and x ~= v then return false end
+    end
+    return true
+  end
+  sleep(3)
+  check(shows("monitor_4", "PFD"), "boots to the PFD with the elevation controller missing", screen("monitor_4"):match("[^\n]*"))
+
+  -- 1. DEBUG and KILL drive the controllers that are there.
+  type_line("debug")
+  check(wait_for(function() return present_at(15) end, 8) ~= nil,
+    "debug on the ground puts every present controller at 15", textutils.serialize(w.cmd))
+  check(w.cmd.lift == 0, "the missing elevation controller is not written", w.cmd.lift)
+  local t0 = os.clock()
+  for i = 1, #"kill" do os.queueEvent("char", ("kill"):sub(i, i)) end
+  os.queueEvent("key", keys.enter, false)
+  local killed
+  while os.clock() - t0 < 2 do
+    if present_at(0) then killed = os.clock() - t0; break end
+    sleep(0.05)
+  end
+  check(killed ~= nil and killed <= 1, "kill zeroes every present controller within 1 s", tostring(killed))
+  sleep(0.5)
+
+  -- 2. The elevation controller is attached and flown.
+  held_back = {}
+  os.queueEvent("peripheral", lift)
+  sleep(1)
+  type_line("alt 120")
+  type_line("hover")
+  check(wait_y(120, 70) ~= nil, "after attaching the elevation the ship climbs to Y 120", string.format("y %.2f", w.y))
+
+  -- 3. Ship telemetry fails for 2 s in cruise: safe hold, then back to 15 m/s.
+  type_line("spd 15")
+  type_line("cruise")
+  sleep(3)
+  local thrust0, lift0 = w.cmd.thrust, w.cmd.lift
+  local get_velocity = w.ship.getVelocity
+  w.ship.getVelocity = function() error("velocity unavailable", 0) end
+  local thrust_min, lift_dev, alerted = thrust0, 0, false
+  t0 = os.clock()
+  while os.clock() - t0 < 2 do
+    thrust_min = math.min(thrust_min, w.cmd.thrust)
+    lift_dev = math.max(lift_dev, math.abs(w.cmd.lift - lift0))
+    if term_shows("SHIP TELEMETRY") then alerted = true end
+    sleep(0.1)
+  end
+  w.ship.getVelocity = get_velocity
+  check(alerted, "the terminal shows SHIP TELEMETRY", term_text())
+  check(thrust_min < thrust0, "rear thrust drops during the fault", thrust0 .. " -> " .. thrust_min)
+  check(lift_dev <= 0.1 * math.max(lift0, 1), "the elevation stays within 10 %", lift0 .. " +- " .. lift_dev)
+  sleep(20)
+  local speed = math.sqrt(w.vx * w.vx + w.vz * w.vz)
+  check(math.abs(speed - 15) < 1.5, "20 s after the fault the ship cruises at 15 m/s", string.format("%.2f", speed))
+  dump("after telemetry fault")
+
+  -- 4. monitor_5 fails to draw for 1 s: flight goes on, the MFD comes back.
+  local m5 = monitors.monitor_5
+  local page5 = shows("monitor_5", "HSI") and "HSI" or screen("monitor_5"):match("%u%u%u+")
+  local mw, mb = m5.obj.write, m5.obj.blit
+  m5.obj.write = function() error("monitor_5 failed", 0) end
+  m5.obj.blit = m5.obj.write
+  local y_dev = 0
+  t0 = os.clock()
+  local reported = false
+  while os.clock() - t0 < 1 do
+    y_dev = math.max(y_dev, math.abs(w.y - 120))
+    if term_shows("DISPLAY ERROR") then reported = true end
+    sleep(0.1)
+  end
+  m5.obj.write, m5.obj.blit = mw, mb
+  m5.obj.clear()
+  local back = wait_for(function()
+    y_dev = math.max(y_dev, math.abs(w.y - 120))
+    return shows("monitor_5", page5)
+  end, 3)
+  check(back ~= nil, "monitor_5 shows " .. tostring(page5) .. " again within 3 s", screen("monitor_5"):match("[^\n]*"))
+  check(y_dev <= 1, "altitude stays within 1 block while a monitor fails", string.format("%.2f", y_dev))
+  check(reported, "the terminal reports DISPLAY ERROR", term_text():match("[^\n]*ERROR[^\n]*"))
+
+  -- 5. Every monitor detached: the terminal still flies the ship.
+  local names = { "monitor_4", "monitor_5", "monitor_6", "monitor_7", "monitor_9" }
+  for _, name in ipairs(names) do held_back[name] = true end
+  for _, name in ipairs(names) do os.queueEvent("peripheral_detach", name) end
+  sleep(1)
+  type_line("alt 125")
+  check(wait_y(125, 40) ~= nil, "with every monitor gone 'alt 125' still climbs to 125", string.format("y %.2f", w.y))
+  for _, m in pairs(monitors) do m.obj.clear() end
+  held_back = {}
+  for _, name in ipairs(names) do os.queueEvent("peripheral", name) end
+  check(wait_for(function() return shows("monitor_4", "PFD") end, 3) ~= nil,
+    "after reattaching, monitor_4 shows the PFD", screen("monitor_4"):match("[^\n]*"))
+  dump("monitors back")
+
+  -- 6. Rednet commands must carry this ship's ID.
+  type_line("hover")
+  sleep(2)
+  os.queueEvent("rednet_message", 99, { ap = "cmd", c = "mode", v = "KILL" }, cfg.protocol)
+  sleep(1)
+  check(term_shows("mode HOVER"), "a rednet command without a ship ID is ignored", term_text():match("mode %u+"))
+  os.queueEvent("rednet_message", 99, { ap = "cmd", c = "mode", v = "KILL", ship = 7 }, cfg.protocol)
+  sleep(1)
+  check(term_shows("mode KILL"), "the same command with this ship's ID is taken", term_text():match("mode %u+"))
+end
+
+local role = scenario == "flight" and "flight" or "both"
+local scripts = { both = both_script, missing = missing_script, flight = flight_script, nav = nav_script, fault = fault_script }
+local ok, err = pcall(parallel.waitForAny,
+  physics,
+  function() shell.run("/ap_start.lua", role) end,
+  scripts[scenario])
+if not ok then
+  failures = failures + 1
+  report[#report + 1] = "FAIL  harness error: " .. tostring(err)
+end
+report[#report + 1] = failures == 0 and "ALL CC CHECKS PASSED" or (failures .. " CC CHECK(S) FAILED")
+local h = fs.open("/report.txt", "w")
+h.write(table.concat(report, "\n"))
+h.close()
+os.shutdown()

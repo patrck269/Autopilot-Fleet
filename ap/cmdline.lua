@@ -16,16 +16,17 @@ M.HELP = {
   "rcs check   find each RCS corner (HOVER)",
   "rcs apply   use the layout it found",
   "rcs reset   forget the learned RCS strength",
-  "doors open|close  bomb bay doors",
+  "doors open|close [bay]  bomb bay doors",
   "salvo <1|3|5|10|all>  bombs per drop",
-  "drop        drop one salvo (Y>=200, doors open)",
-  "reload      mark every bomb loaded",
+  "drop [bay]  drop one salvo (Y>=200, doors open)",
+  "reload [bay]  mark the bombs loaded",
   "rcs off|on  release RCS to the helm / take it back",
   "goto X Z [Y] [BRG]  fly there and hold (or <name>)",
   "wp save|del <name>, wp list  named waypoints",
   "route add X Z [Y] [BRG]|<name>  add leg (BRG: stop)",
   "route go|clear|list  fly / empty / show the route",
   "rec on|off  flight recorder (/ap_rec.csv)",
+  "damage [clear]  dead thrusters; clear forgets",
   "dock fwd|aft|port|stbd|up|down N, turn N, here",
 }
 
@@ -71,7 +72,17 @@ function M.parse(line)
   if head == nil then return nil, "" end
   if head == "help" or head == "?" then return "help", tonumber(words[2]) end
   if MODES[head] then return { c = "mode", v = MODES[head] } end
-  if head == "sync" or head == "recal" or head == "drop" or head == "reload" then return { c = head } end
+  if head == "sync" or head == "recal" then return { c = head } end
+  if head == "damage" then
+    if words[2] == nil then return { c = "damage" } end
+    if words[2] == "clear" and words[3] == nil then return { c = "damage_clear" } end
+    return nil, "damage [clear]"
+  end
+  -- Bomb bays: an optional bay name (any case) picks one bay.
+  if head == "drop" or head == "reload" then
+    if words[3] ~= nil then return nil, head .. " [bay]" end
+    return { c = head, v = words[2] }
+  end
   -- In the air the autopilot refuses a plain 'debug' (it drops the lift).
   if head == "debug" then
     if words[2] == nil then return { c = "debug" } end
@@ -124,8 +135,10 @@ function M.parse(line)
     return nil, "dock fwd|aft|port|stbd|up|down <blocks> | dock turn <deg> | dock here"
   end
   if head == "doors" then
-    if words[2] == "open" or words[2] == "close" then return { c = "doors", v = words[2] } end
-    return nil, "doors open | doors close"
+    if (words[2] == "open" or words[2] == "close") and words[4] == nil then
+      return { c = "doors", v = { state = words[2], bay = words[3] } }
+    end
+    return nil, "doors open|close [bay]"
   end
   if head == "salvo" then
     if words[2] == nil then return nil, "salvo 1|3|5|10|all" end

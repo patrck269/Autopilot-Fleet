@@ -13,6 +13,7 @@
 -- they follow cargo and hull changes too. On the ground, while asked to
 -- climb, RPM is raised step by step until the hull lifts off.
 local util = require("ap.util")
+local layout = require("ap.layout")
 
 local M = {}
 M.__index = M
@@ -23,7 +24,7 @@ M.__index = M
 -- "15 RPM hovers").
 local function k_bounds(cfg, sea_rho)
   local a, g, rho = cfg.altitude, cfg.gravity, sea_rho or 1
-  local cap = cfg.motors.lift_bow_port.cap
+  local cap = layout.of(cfg).cap.lift
   return g / (rho * cap * cap), g / (rho * a.min_hover_rpm * a.min_hover_rpm)
 end
 
@@ -61,22 +62,26 @@ function M:hover_rpm(rho)
   return math.sqrt(self.g / (self.k * rho))
 end
 
--- Share of the hover lift the props make at vertical speed vy: they climb
--- into their own air. Without it k learned on a 5.7 m/s climb was the
--- climb's 0.64 share of the real k; at the top the props got their lift
--- back as the hull slowed, the brake asked for came out about a third as
--- strong and the capture at Y 550 overshot 4.1 blocks (then sank 1.6 under
--- while k was relearned). The share is kept within 0.5 .. 2: nothing past
--- that has been measured.
-function M:lift_share(vy)
-  return 1 / util.clamp(1 + self.loss * (vy or 0), 0.5, 2)
+-- Share of the hover lift the props make at vertical speed vy with the
+-- lift's sign dir (1 forward, -1 reverse; default 1): they move into their
+-- own air. Without it k learned on a 5.7 m/s climb was the climb's 0.64
+-- share of the real k; at the top the props got their lift back as the hull
+-- slowed, the brake asked for came out about a third as strong and the
+-- capture at Y 550 overshot 4.1 blocks (then sank 1.6 under while k was
+-- relearned). Reverse lift pushes down, so a descent is what moves it into
+-- its own air (not measured in game: taken from the thrust direction). The
+-- share is kept within 0.5 .. 2: nothing past that has been measured.
+function M:lift_share(vy, dir)
+  return 1 / util.clamp(1 + self.loss * (vy or 0) * (dir or 1), 0.5, 2)
 end
 
 -- RPM that produces vertical acceleration accel at density rho and vertical
 -- speed vy (negative RPM = reverse lift, only when more than gravity is
--- needed downward).
+-- needed downward). The share is always > 0, so the RPM's sign is the sign
+-- of g + accel and the share is taken for that direction.
 function M:rpm_for(accel, rho, vy)
-  return util.ssqrt((self.g + accel) / (self.k * rho * self:lift_share(vy)))
+  local need = self.g + accel
+  return util.ssqrt(need / (self.k * rho * self:lift_share(vy, need < 0 and -1 or 1)))
 end
 
 -- Seed k from an RPM that is holding the hull level right now. An RPM that
@@ -122,7 +127,7 @@ function M:observe(s, applied_rpm, now, want_up)
   local force = w.f / w.n
   local rho = w.rho / w.n
   local vy = w.vy / w.n
-  local predicted = self.k * rho * force * self:lift_share(vy) - self.g
+  local predicted = self.k * rho * force * self:lift_share(vy, force < 0 and -1 or 1) - self.g
 
   -- Held up by something (ground, dock): still while the model says it should
   -- sink harder than the altitude integral alone can ask for.
@@ -139,7 +144,11 @@ function M:observe(s, applied_rpm, now, want_up)
     self.k_slow = self.k
     return
   end
-  if force <= 0 or math.abs(vy) > self.a.cal_max_vy then return end
+  if force <= 0 then return end
+  -- The window as measured, for the damage detector (ap/damage.lua): the
+  -- lift acceleration seen (accel + g) and the modelled force behind it.
+  self.sample = { t = now, meas = accel + self.g, f = rho * force * self:lift_share(vy), k_before = self.k }
+  if math.abs(vy) > self.a.cal_max_vy then return end
   -- Steady fast windows learn the climb loss against k as last learned in
   -- a steady slow window (a hover, where the loss changes nothing). Against
   -- the k of the same windows k would soak up the loss on a long climb, as
@@ -159,7 +168,8 @@ function M:observe(s, applied_rpm, now, want_up)
   local sample = (accel + self.g) / (rho * force * self:lift_share(vy))
   if not util.finite(sample) or sample <= 0 then return end
   local ratio = util.clamp(sample / self.k, 0.67, 1.5)
-  self.k = util.clamp(self.k * ratio ^ a.cal_rate, self.k_min, self.k_max)
+  -- cal_boost: faster relearning for a while after a hit (damage tolerance).
+  self.k = util.clamp(self.k * ratio ^ math.min(1, a.cal_rate * (self.cal_boost or 1)), self.k_min, self.k_max)
   if steady and not fast then self.k_slow = self.k end
   self.samples = self.samples + 1
   self.last_sample = sample

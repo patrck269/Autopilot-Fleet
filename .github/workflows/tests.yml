@@ -6,4 +6,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y lua5.4
-      - run: lua5.4 tests/test_flight.lua && lua5.4 tests/test_actuators.lua && lua5.4 tests/test_rcscheck.lua && lua5.4 tests/test_install.lua && lua5.4 tests/test_bombs.lua && lua5.4 tests/test_mfd.lua && lua5.4 tests/test_telemetry.lua && lua5.4 tests/test_nav.lua && lua5.4 tests/test_store.lua && lua5.4 tests/test_guard.lua
+      - run: for t in tests/test_*.lua; do echo "== $t" && lua5.4 "$t" || exit 1; done
+      - run: python3 tests/test_fleet.py

@@ -13,6 +13,7 @@
 -- the ground and Y 600, so each step scales them by rho / sea_rho. Acceleration that pitches the nose past
 -- pitch_limit holds the thrust back and pauses the ramp until it recovers.
 local util = require("ap.util")
+local layout = require("ap.layout")
 local rls = require("ap.rls")
 
 local M = {}
@@ -24,7 +25,7 @@ local S = 35 -- drag regressor scale, keeps both RLS columns near 1
 -- density), or nil. sea_rho: air density at sea level.
 function M.new(cfg, saved, sea_rho)
   local c = cfg.speed
-  local cap = cfg.motors.thrust_port.cap
+  local cap = layout.of(cfg).cap.thrust
   local A = c.accel_full
   local Dn = A * (S / c.top_speed) ^ 2
   -- A saved strength at or under min_accel_full was learned at the clamp
@@ -135,6 +136,11 @@ function M:observe(s, applied_f, now)
   local y = ((s.vx - w.vx0) * math.sin(h) - (s.vz - w.vz0) * math.cos(h)) / span
 
   local d = self:density(s)
+  -- The window as measured, for the damage detector (ap/damage.lua): the
+  -- thrust acceleration seen (drag added back) and the modelled force.
+  if math.abs(f) >= 0.02 then
+    self.sample = { t = now, meas = y - self.Dn * x2 * d, f = f * d }
+  end
   self.est:update({ f * d, x2 * d }, y)
   local t = self.est.t
   t[1] = util.clamp(t[1], self.c.min_accel_full, self.c.max_accel_full)
@@ -200,6 +206,15 @@ function M:command(s, dt, cap, applied_rpm, pending, fmax)
     feed = 0
   end
   local accel = feed + c.vel_gain * err + self.integ
+  -- Faster than firm_brake (rsc6 family), a stop the preview says is still
+  -- too fast brakes as hard as allowed (max_brake, clamped below): the
+  -- proportional law eased the brake from about 8 m/s and the hull crept to
+  -- a stop, and with the write interval above a 35 -> 0 stop took 15.6-17.1
+  -- s. The last firm_brake m/s keep the proportional law, which unwinds the
+  -- brake in time.
+  if c.firm_brake and braking and math.abs(v) >= c.firm_brake and err * util.sign(v) < 0 then
+    accel = -util.sign(v) * math.huge
+  end
   -- Ask for at most max_accel beyond drag (max_brake while a stop slows the
   -- hull): strong pushers driven to full take many seconds to spin up and
   -- down again, and overshoot.

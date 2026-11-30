@@ -3,9 +3,9 @@
 --
 -- ctx fields: st (latest flight status or nil), age (s since it arrived),
 -- now, send(c, v), ufc = { text }, arm = {}, reply (last answer text),
--- local_errors / local_warnings (command center checks).
+-- local_errors / local_warnings (command center checks), flight_id ("local"
+-- on a computer that flies itself), lay (the ship's actuator layout).
 local util = require("ap.util")
-local actuators = require("ap.actuators")
 
 local M = {}
 
@@ -423,30 +423,50 @@ M.DOCK = {
 }
 
 ------------------------------------------------------------------ ENG
-local SHORT = {
-  lift_bow_port = "LFT BP", lift_bow_stbd = "LFT BS", lift_stern_port = "LFT SP", lift_stern_stbd = "LFT SS",
-  bow_port = "RCS BP", bow_stbd = "RCS BS", stern_port = "RCS SP", stern_stbd = "RCS SS",
-  thrust_port = "PSH P", thrust_stbd = "PSH S",
-}
-
 M.ENG = {
-  id = "ENG", title = "Electric motors",
+  id = "ENG", title = "Engine and actuators",
   draw = function(c, a, ctx)
     header(c, a, "ENGINE", ctx)
     if no_data(c, a, ctx) then return end
     local st = ctx.st
     local y = a.y + 2
+    local e = st.eng
+    if e then
+      -- Ships with engine gauges: speed and stress of the main engine.
+      c:write(a.x, y, "MAIN ENGINE " .. fmt(e.rpm, 0) .. " RPM", colors.white)
+      y = y + 1
+      local load = (e.su and e.cap and e.cap > 0) and e.su / e.cap or nil
+      local stress = "STRESS " .. fmt(e.su, 0) .. " / " .. fmt(e.cap, 0) .. " SU"
+      if #stress > a.w then stress = "SU " .. fmt(e.su, 0) .. "/" .. fmt(e.cap, 0) end
+      c:write(a.x, y, stress, colors.white)
+      y = y + 1
+      if load then
+        local w = a.w
+        local n = math.floor(util.clamp(load, 0, 1) * w + 0.5)
+        c:fill(a.x, y, w, 1, colors.gray)
+        c:fill(a.x, y, n, 1, load > 0.9 and colors.red or (load > 0.75 and colors.orange or colors.green))
+        c:write(a.x + 1, y, fmt(load * 100, 0) .. "%", colors.white)
+      end
+      y = y + 2
+    end
+    local dead = {}
+    for _, id in ipairs(st.damage and st.damage.dead or {}) do dead[id] = true end
     local label_w = a.w >= 40 and 18 or 7
     local num_w = 12
     local bar_w = a.w - label_w - num_w - 1
-    for _, id in ipairs(actuators.ORDER) do
-      local r = st.motors and st.motors[id]
+    for _, id in ipairs(ctx.lay.order) do
+      local r = st.act and st.act[id]
       if r and y < a.y + a.h then
-        -- red: missing
-        local color = r.present and colors.white or colors.red
-        local label = label_w >= 16 and (r.label or id) or SHORT[id]
+        -- red: missing, magenta: changed by another computer, orange: held by the stress limit
+        local color = colors.white
+        if dead[id] then color = colors.red
+        elseif not r.present then color = colors.red
+        elseif r.foreign then color = colors.magenta
+        elseif r.held then color = colors.orange end
+        local label = label_w >= 16 and (r.label or id) or ctx.lay.short[id]
         c:write(a.x, y, label:sub(1, label_w - 1), color)
-        c:write(a.x + label_w, y, fmt(r.app, 0, 5) .. "/" .. fmt(r.des, 0, 5), colors.lightGray)
+        c:write(a.x + label_w, y, dead[id] and "DEAD" or (fmt(r.app, 0, 5) .. "/" .. fmt(r.des, 0, 5)),
+          dead[id] and colors.red or colors.lightGray)
         if bar_w >= 6 then
           bar(c, a.x + label_w + num_w + 1, y, bar_w, r.app, r.cap, r.fault and colors.red or colors.lime)
         end
@@ -460,24 +480,41 @@ M.ENG = {
 }
 
 ------------------------------------------------------------------ BOMB
--- Bay row i from the bow: port and starboard relay ids (ap/bombs.lua LAYOUT).
-local function port_id(i) return i <= 21 and 13 + i or (i == 22 and 13 or 35) end
-local function stbd_id(i) return 59 - i end
+-- One bay at a time (d.bay, R2 cycles when there are several). The grid
+-- comes from the slot positions: across the hull (x) and along it (y).
+
+-- Bay shown on MFD d (1 when unset or out of range).
+local function shown_bay(b, d)
+  local n = d and d.bay or 1
+  if n < 1 or n > #b.list then n = 1 end
+  return n
+end
+
+-- Cell label: the last two digits of the slot key.
+local function cell_text(key)
+  local digits = (tostring(key):match("(%d+)$") or tostring(key)):sub(-2)
+  return #digits < 2 and ("0" .. digits) or digits
+end
 
 M.BOMB = {
-  id = "BOMB", title = "Bomb bay, salvo, doors and drop",
-  osb = function(ctx)
-    local b = ctx.st and ctx.st.bomb
+  id = "BOMB", title = "Bomb bays, salvo, doors and drop",
+  osb = function(ctx, d)
+    local b = ctx.st and ctx.st.bays
     local size = b and b.size
-    local open = b and b.doors_open
+    local bay = b and b.list[shown_bay(b, d)]
+    local open = bay and bay.doors_open
     local armed = ctx.arm.reload and ctx.now - ctx.arm.reload < 3
     local buttons = {}
-    for i, v in ipairs({ 1, 3, 5, 10, "all" }) do
-      buttons["T" .. i] = { label = v == "all" and "ALL" or tostring(v), lit = size == v,
-        action = function(x) x.send("salvo", v) end }
+    for i, v in ipairs(b and b.sizes or {}) do
+      if i <= 5 then
+        buttons["T" .. i] = { label = v == "all" and "ALL" or tostring(v), lit = size == v,
+          action = function(x) x.send("salvo", v) end }
+      end
     end
-    buttons.L1 = { label = open and "DOOR\nCLOSE" or "DOOR\nOPEN", lit = open,
-      action = function(x) x.send("doors", open and "close" or "open") end }
+    if bay and bay.has_doors then
+      buttons.L1 = { label = open and "DOOR\nCLOSE" or "DOOR\nOPEN", lit = open,
+        action = function(x) x.send("doors", { state = open and "close" or "open", bay = bay.name }) end }
+    end
     buttons.L2 = { label = "DROP\n" .. (b and b.preview and #b.preview or 0), warn = b ~= nil and b.reason == nil,
       action = function(x) x.send("drop") end }
     buttons.R1 = { label = armed and "CONF\nRELOAD" or "RELOAD", warn = armed, action = function(x)
@@ -488,53 +525,85 @@ M.BOMB = {
         x.arm.reload = x.now
       end
     end }
+    if b and #b.list > 1 and d then
+      buttons.R2 = { label = "BAY\n" .. shown_bay(b, d) .. "/" .. #b.list,
+        action = function() d.bay = shown_bay(b, d) % #b.list + 1 end }
+    end
     return buttons
   end,
-  draw = function(c, a, ctx)
-    header(c, a, "BOMB BAY", ctx)
+  draw = function(c, a, ctx, d)
+    local b = ctx.st and ctx.st.bays
+    local n = b and shown_bay(b, d) or 1
+    local bay = b and b.list[n]
+    header(c, a, (b and #b.list > 1 and bay) and ("BOMB BAY " .. bay.name .. " " .. n .. "/" .. #b.list) or "BOMB BAY", ctx)
     if no_data(c, a, ctx) then return end
-    local b = ctx.st.bomb
-    if not b then return end
+    if not bay then return end
     local next_set = {}
-    for _, id in ipairs(b.preview or {}) do next_set[id] = true end
-    local function bg(id)
-      if not b.present[id] then return colors.red end
-      if b.used[id] then return colors.gray end
-      if next_set[id] then return colors.yellow end
+    for _, key in ipairs(b.preview or {}) do next_set[key] = true end
+    local function bg(sl)
+      if not sl.present then return colors.red end
+      if sl.used then return colors.gray end
+      if next_set[sl.key] then return colors.yellow end
       return colors.lime
     end
+    -- Grid cell of every slot: cx across (0 = port), cy along (0 = bow end).
+    local minx, miny, maxcx, maxcy = math.huge, math.huge, 0, 0
+    for _, sl in ipairs(bay.slots) do
+      minx, miny = math.min(minx, sl.x), math.min(miny, sl.y)
+    end
+    local cells = {}
+    for i, sl in ipairs(bay.slots) do
+      local cx, cy = util.round(sl.x - minx), util.round(sl.y - miny)
+      cells[i] = { cx = cx, cy = cy, sl = sl }
+      maxcx, maxcy = math.max(maxcx, cx), math.max(maxcy, cy)
+    end
+    local ncols, nrows = maxcy + 1, maxcx + 1 -- horizontal grid: columns along the hull
     local y = a.y + 2
     local tx, tw = a.x, a.w -- where the text lines go
-    local cw = (a.w >= 2 + 23 * 3) and 3 or ((a.w >= 2 + 23) and 1 or 0)
-    if cw > 0 then
+    local drawn = #bay.slots > 0
+    local labelled = false -- slot numbers visible in the grid
+    if drawn and a.w >= 2 + ncols then
       -- Bow on the left; starboard row on top.
+      local cw = a.w >= 2 + 3 * ncols and 3 or 1
       c:write(a.x, y, "S", colors.white)
-      c:write(a.x, y + 1, "P", colors.white)
-      for i = 1, 23 do
-        local x = a.x + 2 + (i - 1) * cw
-        for row, id in ipairs({ stbd_id(i), port_id(i) }) do
-          local text = cw == 3 and string.format("%02d ", id) or " "
-          c:write(x, y + row - 1, text:sub(1, cw), colors.black, bg(id))
-        end
+      if nrows > 1 then c:write(a.x, y + nrows - 1, "P", colors.white) end
+      for _, cell in ipairs(cells) do
+        local text = cw == 3 and (cell_text(cell.sl.key) .. " ") or " "
+        c:write(a.x + 2 + cell.cy * cw, y + (maxcx - cell.cx), text:sub(1, cw), colors.black, bg(cell.sl))
       end
-      y = y + 3
-    elseif a.h >= 2 + 24 and a.w >= 6 + 12 then
-      -- Narrow and tall: the bay stands upright, bow at the top, the text
-      -- beside it.
-      c:write(a.x, y, "P  S", colors.white)
-      for i = 1, 23 do
-        c:write(a.x, y + i, string.format("%02d", port_id(i)), colors.black, bg(port_id(i)))
-        c:write(a.x + 3, y + i, string.format("%02d", stbd_id(i)), colors.black, bg(stbd_id(i)))
+      y = y + nrows + 1
+      labelled = cw == 3
+    elseif drawn and a.h >= 3 + ncols then
+      -- Narrow and tall: the bay stands upright, bow at the top, port on the
+      -- left, the text beside it.
+      local cw = a.w >= 3 * nrows + 12 and 3 or 1
+      c:write(a.x, y, "P", colors.white)
+      if nrows > 1 then c:write(a.x + (nrows - 1) * cw, y, "S", colors.white) end
+      for _, cell in ipairs(cells) do
+        local text = cw == 3 and cell_text(cell.sl.key) or " "
+        c:write(a.x + cell.cx * cw, y + 1 + cell.cy, text, colors.black, bg(cell.sl))
       end
-      tx, tw = a.x + 7, a.w - 7
+      tx = a.x + nrows * cw + 1
+      tw = a.w - (tx - a.x)
+      labelled = cw == 3
     end
+    local doors
+    if not bay.has_doors then
+      doors = { "NO DOORS", colors.white }
+    elseif not bay.door_present then
+      doors = { "DOOR RELAY MISSING", colors.red }
+    else
+      doors = { bay.doors_open and ("DOORS OPEN " .. math.floor(bay.door_open_for or 0) .. "s") or "DOORS CLOSED",
+        bay.doors_open and colors.orange or colors.white }
+    end
+    local preview = {}
+    for i, key in ipairs(b.preview or {}) do preview[i] = cell_text(key) end
     local lines = {
-      { "LOADED " .. b.left .. "/46  SALVO " .. tostring(b.size), colors.white },
-      { b.doors_open and ("DOORS OPEN " .. math.floor(b.door_open_for or 0) .. "s") or "DOORS CLOSED",
-        b.doors_open and colors.orange or colors.white },
+      { "LOADED " .. b.left .. "/" .. b.total .. "  SALVO " .. tostring(b.size), colors.white },
+      doors,
       { "NEXT DROP: " .. (b.reason or "READY"), b.reason and colors.red or colors.lime },
     }
-    if cw ~= 3 then lines[#lines + 1] = { "Next: " .. table.concat(b.preview or {}, ","), colors.yellow } end
+    if not labelled then lines[#lines + 1] = { "Next: " .. table.concat(preview, ","), colors.yellow } end
     if ctx.reply then lines[#lines + 1] = { ctx.reply, colors.lightGray } end
     for _, l in ipairs(lines) do
       for _, part in ipairs(wrap(l[1], tw)) do
@@ -585,7 +654,7 @@ M.CAL = {
       { "Lift constant k", "Lift k", al.k and string.format("%.4g", al.k) or "---" },
       { "Alt integral", "Alt integ", fmt(al.integ, 2) .. " m/s2" },
       { "Ship mass", "Mass", fmt(s.mass, 0) .. " kg" },
-      { "Level trim", "Level", "P " .. fmt(st.level.pitch * 100, 1) .. "%  R " .. fmt(st.level.roll * 100, 1) .. "%" },
+      st.level and { "Level trim", "Level", "P " .. fmt(st.level.pitch * 100, 1) .. "%  R " .. fmt(st.level.roll * 100, 1) .. "%" } or false,
       { "Thrust accel", "Thrust", fmt(sp.A, 2) .. " m/s2 at full" },
       { "Drag at 35", "Drag @35", fmt(sp.drag35, 2) .. " m/s2" },
       { "RCS yaw", "RCS yaw", fmt(st.hdg.yaw_b, 2) .. " deg/s2 at full" },
@@ -593,6 +662,9 @@ M.CAL = {
       { "Bow axis", "Bow axis", tostring(st.hdg.bow) .. (st.hdg.bow_learned and " (learned)"
         or (st.hdg.frame_ok and " (config, confirmed)" or " (config)")) },
     }
+    for i = #rows, 1, -1 do
+      if not rows[i] then table.remove(rows, i) end
+    end
     local y = a.y + 2
     local last = a.y + a.h - (al.saturated and 2 or 1)
     -- Wide: label and value side by side. Narrow and tall: value under its
@@ -677,10 +749,15 @@ M.SYS = {
     end
     local st = ctx.st
     if st then
-      line("Flight loop " .. tostring(st.slug or "") .. "  " .. fmt(ctx.age, 1) .. " s",
+      local who = (ctx.flight_id == nil or ctx.flight_id == "local") and "Flight loop "
+        or ("Flight #" .. tostring(ctx.flight_id) .. " ")
+      line(who .. tostring(st.slug or "") .. "  " .. fmt(ctx.age, 1) .. " s",
         ctx.age > 3 and colors.red or colors.lime)
+      if st.draft then
+        line("SHIP PROFILE IS A DRAFT: run fleet.py adopt " .. tostring(st.ship_name), colors.orange)
+      end
     else
-      line("No flight data", colors.red)
+      line(ctx.flight_id == "local" and "No flight data" or "No flight computer heard", colors.red)
     end
     for _, e in ipairs(ctx.local_errors or {}) do line("CMD ERROR " .. e, colors.red) end
     for _, w in ipairs(ctx.local_warnings or {}) do line("CMD " .. w, colors.orange) end
@@ -758,6 +835,12 @@ M.UFC = {
   end,
 }
 
-M.LIST = { M.PFD, M.AP, M.HSI, M.NAV, M.DOCK, M.ENG, M.BOMB, M.CAL, M.SYS, M.UFC }
+-- The pages this ship has: BOMB only with a bomb bay.
+function M.list(cfg)
+  local list = { M.PFD, M.AP, M.HSI, M.NAV, M.DOCK, M.ENG }
+  if #cfg.bays > 0 then list[#list + 1] = M.BOMB end
+  for _, p in ipairs({ M.CAL, M.SYS, M.UFC }) do list[#list + 1] = p end
+  return list
+end
 
 return M

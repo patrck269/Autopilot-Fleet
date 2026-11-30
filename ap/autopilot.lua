@@ -20,8 +20,9 @@ local speed = require("ap.speed")
 local heading = require("ap.heading")
 local motion = require("ap.motion")
 local rcscheck = require("ap.rcscheck")
-local actuators = require("ap.actuators")
+local layout = require("ap.layout")
 local level = require("ap.level")
+local damage = require("ap.damage")
 local nav = require("ap.nav")
 local station = require("ap.station")
 
@@ -31,7 +32,7 @@ M.__index = M
 M.MODES = { STBY = true, HOVER = true, CRUISE = true, NAV = true, KILL = true, DEBUG = true }
 -- Modes in which the autopilot flies the hull.
 M.FLYING = { HOVER = true, CRUISE = true, NAV = true }
-local RCS = actuators.GROUPS.rcs
+local RCS = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
 
 -- saved: prior calibration ({ k =, A =, Dn =, yaw_b =, rcs_cap =, bow =, station = }) or nil.
 -- sea_rho: air density at sea level (seeds the hover guess; the learned
@@ -60,22 +61,25 @@ function M.new(cfg, saved, sea_rho, tel, opts)
     hdg = heading.new(cfg, saved, sea_rho),
     motion = motion.new(cfg, tel, sea_rho),
     sea_rho = sea_rho or 1,
-    level = level.new(cfg),
+    -- Four lift corners are levelled; a single lift has nothing to trim.
+    level = #layout.of(cfg).groups.lift == 4 and level.new(cfg) or nil,
     nav = nav.new(cfg, opts and opts.nav),
-    station = station.new(cfg, saved, cfg.motors.thrust_port.cap, cfg.motors.bow_port.cap),
+    station = station.new(cfg, saved, layout.of(cfg).cap.thrust, layout.of(cfg).cap.rcs),
     station_pt = nil,  -- point station keeping holds this step ({ x, z }) or nil
     sway_target = nil, -- sideways velocity target (m/s to starboard) outside station keeping
     rcs_off = opts ~= nil and opts.rcs_off == true,
     bow_learned = bow ~= nil,
     rcs_map = saved and saved.rcs_map or nil, -- RCS layout from an earlier check (applied at start-up)
     rcs_found = nil,                           -- a differing layout found by the last check
+    lay = layout.of(cfg),
     caps = {},
     accel_limited_since = nil,
     events = {},
     lost = { lift = false, thrust = false, rcs = false }, -- motor groups with a motor gone (set each step)
     lift_now = 0,      -- collective lift RPM on the motors at the last step
   }, M)
-  for id, c in pairs(cfg.motors) do self.caps[id] = c.cap end
+  for id, c in pairs(cfg.actuators) do self.caps[id] = c.cap end
+  self.damage = damage.new(cfg, self.lay, function(text) self:log(text) end)
   return self
 end
 
@@ -108,7 +112,7 @@ function M:engage(mode, s)
     if not M.FLYING[prev] then
       self.hdg:reset()
       self.spd:reset(s.v_fwd)
-      self.level:reset()
+      if self.level then self.level:reset() end
     end
     if mode == "CRUISE" then
       self.spd:set_target(self.tgt.spd, s.v_fwd)
@@ -333,7 +337,7 @@ function M:command(msg, s)
   elseif c == "debug" then
     -- DEBUG drops the lift to debug_rpm: in the air that needs 'debug confirm'
     -- (which sends mode DEBUG, as the MFD's two presses do).
-    if self.lift_now > self.cfg.debug_rpm and not (M.FLYING[self.mode] and self.alt.grounded) then
+    if math.abs(self.lift_now) > self.cfg.debug_rpm and not (M.FLYING[self.mode] and self.alt.grounded) then
       return false, "airborne: type 'debug confirm' to drop the lift to " .. self.cfg.debug_rpm .. " RPM"
     end
     return self:command({ c = "mode", v = "DEBUG" }, s)
@@ -384,6 +388,18 @@ function M:command(msg, s)
     self.rcs_found = nil
     self:log("RCS LAYOUT SAVED")
     return true, "rcs layout saved; the flight computer restarts with it"
+  elseif c == "damage" then
+    local dead = self.damage:dead_list()
+    if #dead == 0 then
+      return true, self.damage.weak and "no dead actuator; rear thrust weak" or "no damage found"
+    end
+    local labels = {}
+    for i, id in ipairs(dead) do labels[i] = self.cfg.actuators[id].label end
+    return true, "dead: " .. table.concat(labels, ", ")
+  elseif c == "damage_clear" then
+    self.damage:clear()
+    self:log("DAMAGE CLEARED")
+    return true, "damage cleared: every actuator counted healthy again"
   elseif c == "recal" then
     -- Forget the hover calibration: back to the default guess, then learn
     -- again in flight. (Seeding from the lift RPM on screen would keep a bad
@@ -395,13 +411,126 @@ function M:command(msg, s)
   return false, "unknown command " .. tostring(c)
 end
 
--- Collective lift RPM L spread over the four corners by the levelling. The
--- levelling reads pitch and roll along the bow axis, so it waits until the
--- pushers have confirmed (or corrected) that axis: with frame.forward wrong
--- it would tip the hull further instead of levelling it.
+-- Collective lift RPM L: on a single lift as is; over four corners spread
+-- by the levelling. The levelling reads pitch and roll along the bow axis,
+-- so it waits until the rear thrust has confirmed (or corrected) that axis:
+-- with frame.forward wrong it would tip the hull further instead of
+-- levelling it.
 function M:put_lift(out, L, s, dt)
+  if not self.level then
+    out.lift = L
+    return
+  end
   local active = not self.alt.grounded and (self.motion.frame_ok or self.bow_learned)
-  for id, rpm in pairs(self.level:mix(L, s, dt, active)) do out[id] = rpm end
+  for id, rpm in pairs(self.level:mix(L, s, dt, active, self.gone)) do out[id] = rpm end
+end
+
+-- Lift corners out of four that are dead or gone (damage tolerance).
+function M:lift_gone()
+  local n, list = 0, {}
+  if not self.level or not self.gone then return 0, list end
+  for _, id in ipairs(self.lay.groups.lift) do
+    if self.gone[id] then
+      n = n + 1
+      list[#list + 1] = id
+    end
+  end
+  return n, list
+end
+
+-- RPM cap for the altitude loop: on three corners each carries more, so
+-- the collective is held to cap / sqrt(2) and the mix stays under the cap.
+function M:lift_cap()
+  if self:lift_gone() == 1 then return self.lay.cap.lift / math.sqrt(2) end
+  return self.lay.cap.lift
+end
+
+-- Damage tolerance, once per step (cfg.damage.reallocate): what happens on
+-- entering and leaving an impact recovery, and the descent on too little lift.
+function M:damage_step(s, now)
+  local dmg, c = self.damage, self.cfg.damage
+  if dmg.entered then
+    local e = dmg.entered
+    dmg.entered = nil
+    self.hdg:reset()
+    self.spd:reset(s.v_fwd)
+    self.spd_sent = nil
+    self.station:reset()
+    self.hover_pt = nil
+    self.impact_settled = false
+    self.spin_stop = true
+    self.impact_active = true
+    if e.mass_old and e.mass_new and e.mass_new > 0 then
+      -- Lift and thrust per RPM^2 go with 1 / mass.
+      local r = e.mass_old / e.mass_new
+      self.alt.k = util.clamp(self.alt.k * r, self.alt.k_min, self.alt.k_max)
+      self.alt.k_slow = self.alt.k
+      local sc = self.cfg.speed
+      self.spd.A = util.clamp(self.spd.A * r, sc.min_accel_full, sc.max_accel_full)
+      self.spd.est.t[1] = self.spd.A
+      self:log("MASS " .. util.fmt(e.mass_old, 0) .. " -> " .. util.fmt(e.mass_new, 0))
+    end
+  end
+  if self.impact_active and not dmg.impact_until then
+    -- Recovered: relearn faster for a while, the trims from scratch.
+    self.impact_active = false
+    self.boost_until = now + c.impact_boost
+    if self.level then self.level:reset() end
+  end
+  local boosting = self.boost_until ~= nil and now < self.boost_until
+  self.alt.cal_boost = boosting and 2 or nil
+  if self.level then self.level.ki_boost = boosting and 4 or nil end
+  if self.boost_until and not boosting then self.boost_until = nil end
+
+  -- Not enough lift: the lift left cannot hold the hull (or level it).
+  local flying = M.FLYING[self.mode] and not self.alt.grounded
+  local cause
+  if flying then
+    if not self.level then
+      if self.gone.lift then cause = "LIFT DEAD" end
+    else
+      local n, list = self:lift_gone()
+      local diagonal = n == 2 and ((self.gone.lift_bow_port and self.gone.lift_stern_stbd)
+        or (self.gone.lift_bow_stbd and self.gone.lift_stern_port))
+      if n >= 3 or (n == 2 and not diagonal) then cause = "LIFT CORNERS OUT" end
+    end
+    if self.alt.saturated and s.vy < c.sink_vy and s.y < (self.tgt.alt or s.y) - self.cfg.altitude.hold_band then
+      self.sat_since = self.sat_since or now
+    else
+      self.sat_since = nil
+    end
+    if not cause and self.sat_since and now - self.sat_since >= c.sink_time then cause = "LIFT AT CAP" end
+  else
+    self.sat_since = nil
+  end
+  if not self.sinking then
+    if cause then
+      self.sinking = true
+      self.off_cap_since = nil
+      self:log("NOT ENOUGH LIFT: DESCENDING (" .. cause .. ")")
+      -- The windows that showed the lift failing taught the hover nothing:
+      -- back to the calibration of the last minute.
+      local k_ref = dmg:k_ref()
+      if k_ref and k_ref > self.alt.k then self.alt.k, self.alt.k_slow = k_ref, k_ref end
+      self.alt.win, self.spd.win, self.hdg.win, self.motion.win, self.station.win = nil, nil, nil, nil, nil
+    end
+  elseif not flying then
+    self.sinking = nil
+    self:log("DESCENT ENDED: ON THE GROUND")
+  elseif self.alt.saturated then
+    self.off_cap_since = nil
+  else
+    self.off_cap_since = self.off_cap_since or now
+    if now - self.off_cap_since >= c.sink_time then
+      self.sinking = nil
+      self:log("DESCENT ENDED: LIFT HOLDS")
+    end
+  end
+end
+
+-- Rear thrust RPM T on every thruster (one, or a port/starboard pair).
+function M:put_thrust(out, T)
+  for _, id in ipairs(self.lay.groups.thrust) do out[id] = T end
 end
 
 -- RPM to hold while no control step can run (a Lua error in it, no ship
@@ -412,14 +541,14 @@ end
 function M:safe_out(s)
   local out = {}
   if self.mode == "KILL" then
-    for _, id in ipairs(actuators.ORDER) do out[id] = 0 end
+    for _, id in ipairs(self.lay.order) do out[id] = 0 end
     return out
   end
   if M.FLYING[self.mode] and s then
-    local hover = util.round(util.clamp(self.alt:hover_rpm(s.rho), 0, self.caps.lift_bow_port))
-    for _, id in ipairs(actuators.GROUPS.lift) do out[id] = hover end
+    local hover = util.round(util.clamp(self.alt:hover_rpm(s.rho), 0, self.lay.cap.lift))
+    for _, id in ipairs(self.lay.groups.lift) do out[id] = hover end
   end
-  out.thrust_port, out.thrust_stbd = 0, 0
+  self:put_thrust(out, 0)
   for _, id in ipairs(RCS) do out[id] = 0 end
   return out
 end
@@ -431,13 +560,25 @@ function M:step(s, now, dt, bank)
   bank.exact = self.mode == "DEBUG"
   bank.fine_lift = false
   local thr_applied = bank:effective("thrust")
-  local thr_cap = self.caps.thrust_port
-  -- A motor gone from the network (ap/actuators.lua) is modelled at its last
+  local thr_cap = self.lay.cap.thrust
+  -- An actuator gone from the network (ap/bank.lua) is modelled at its last
   -- RPM. The closed loops keep flying with what is left; learning that
   -- would credit the group's force wrongly pauses.
   local lost = { lift = bank:group_lost("lift"), thrust = bank:group_lost("thrust"), rcs = bank:group_lost("rcs") }
   self.lost = lost
   self.station.paused = lost.thrust or lost.rcs
+  -- Damage tolerance (cfg.damage.reallocate): actuators found dead count as
+  -- making no force, and those dead or gone (no peripheral) are flown around.
+  local realloc = cfg.damage.reallocate
+  local dead = realloc and self.damage:dead() or {}
+  bank.dead = realloc and dead or nil
+  local gone = {}
+  if realloc then
+    for _, id in ipairs(self.lay.order) do
+      if dead[id] or bank.ch[id].dev == nil then gone[id] = true end
+    end
+  end
+  self.gone = gone
   self.lift_now = bank:effective("lift")
 
   if self.mode == "KILL" then
@@ -445,7 +586,7 @@ function M:step(s, now, dt, bank)
   end
   if self.mode == "DEBUG" then
     -- The bank multiplies by sign on write; pre-multiply so the block gets +rpm.
-    for _, id in ipairs(actuators.ORDER) do out[id] = cfg.debug_rpm * (cfg.motors[id].sign or 1) end
+    for _, id in ipairs(self.lay.order) do out[id] = cfg.debug_rpm * (cfg.actuators[id].sign or 1) end
     return out
   end
 
@@ -476,7 +617,7 @@ function M:step(s, now, dt, bank)
   local lift_prop = bank:effective("lift", now)
   local thr_prop = bank:effective("thrust", now)
   local rcs_prop = {}
-  for _, id in ipairs(RCS) do rcs_prop[id] = bank:prop(id, now) end
+  for _, id in ipairs(RCS) do rcs_prop[id] = dead[id] and 0 or bank:prop(id, now) end
   local u_now, sw_now = heading.applied(rcs_prop, self.caps)
   local thr_f = util.ssq(thr_prop) / (thr_cap * thr_cap)
   -- The hover is learned only while the autopilot flies the hull. Parked
@@ -484,7 +625,13 @@ function M:step(s, now, dt, bank)
   -- resting on its moorings would teach that 15 RPM hovers.
   -- A sample identical to the last one (a ship that is not ticking) teaches
   -- nothing: live, one second of them moved the hover calibration 20%.
-  if (self.frozen_for or 0) > 0 then
+  -- While the engine is overstressed (rsc driver) nothing turns: learning
+  -- from it would teach every model that the props do nothing. Restart the
+  -- windows after.
+  -- Recovering from a hit or descending on too little lift (damage
+  -- tolerance), nothing the hull does now says anything about the models.
+  local damaged = realloc and (self.damage.impact_until ~= nil or self.sinking or self.spin_stop)
+  if (self.frozen_for or 0) > 0 or bank:overstressed(now) or damaged then
     self.alt.win, self.spd.win, self.hdg.win, self.motion.win, self.station.win = nil, nil, nil, nil, nil
   else
     if lost.lift then
@@ -503,10 +650,21 @@ function M:step(s, now, dt, bank)
     else
       -- The pushers' changing force turns the hull through their off-centre
       -- thrust line: heading:observe skips those windows (it gets thr_f).
-      if lost.rcs then self.hdg.win = nil else self.hdg:observe(s, u_now, now, thr_f) end
+      -- A lone pusher (or one weakened, side unknown) turns the hull with its
+      -- thrust: the turning strength would be learned from that too.
+      local lone = realloc and (self.damage.weak or self.pusher_out)
+      if lost.rcs or lone then self.hdg.win = nil else self.hdg:observe(s, u_now, now, thr_f) end
       if lost.rcs or lost.thrust then self.motion.win = nil else self.motion:observe(s, thr_f, sw_now, now) end
     end
   end
+  -- Damage: actuators that make no force, hits, mass changes (ap/damage.lua).
+  if (self.frozen_for or 0) == 0 then self.damage:observe(s, now, dt, bank, self) end
+  if realloc then
+    self:damage_step(s, now)
+  else
+    self.sinking = nil
+  end
+  damaged = realloc and (self.damage.impact_until ~= nil or self.sinking)
 
   -- The rear thrusters showed the bow is on another axis than configured:
   -- switch to it, keep pointing where the ship points now, relearn speed.
@@ -525,7 +683,7 @@ function M:step(s, now, dt, bank)
   end
 
   if not flying then
-    out.thrust_port, out.thrust_stbd = 0, 0
+    self:put_thrust(out, 0)
     for _, id in ipairs(RCS) do out[id] = 0 end
     return out
   end
@@ -535,8 +693,8 @@ function M:step(s, now, dt, bank)
     local log = function(text) self:log(text) end
     local rpm = self.check:step(s, now, log)
     if rpm then
-      self:put_lift(out, self.alt:command(s, self.tgt.alt, dt, self.caps.lift_bow_port), s, dt)
-      out.thrust_port, out.thrust_stbd = 0, 0
+      self:put_lift(out, self.alt:command(s, self.tgt.alt, dt, self.lay.cap.lift), s, dt)
+      self:put_thrust(out, 0)
       for _, id in ipairs(RCS) do out[id] = rpm[id] end
       return out
     end
@@ -546,7 +704,10 @@ function M:step(s, now, dt, bank)
   local prev_pt = self.station_pt
   local was_station = prev_pt ~= nil
   self.station_pt = nil
-  if self.mode == "NAV" then
+  if damaged then
+    -- Descending or recovering: NAV keeps its phase, no point is held.
+    self.sway_target = 0
+  elseif self.mode == "NAV" then
     local cmd = self.nav:step(s, now, math.abs(self.spd:accel_full(s) * thr_f), self.spd.resting)
     self.tgt.alt, self.tgt.brg, self.tgt.spd = cmd.alt, cmd.brg, cmd.spd
     self.station_pt = cmd.station
@@ -567,10 +728,10 @@ function M:step(s, now, dt, bank)
     self.spd:reset(s.v_fwd)
     self.spd_sent = nil
   end
-  self:put_lift(out, self.alt:command(s, self.tgt.alt, dt, self.caps.lift_bow_port), s, dt)
+  self:put_lift(out, self.alt:command(s, self.tgt.alt, dt, self:lift_cap()), s, dt)
 
   local rcs_set = {}
-  for _, id in ipairs(RCS) do rcs_set[id] = bank:applied(id) end
+  for _, id in ipairs(RCS) do rcs_set[id] = dead[id] and 0 or bank:applied(id) end
   local u_set, sw_set = heading.applied(rcs_set, self.caps)
   -- Sea-level sideways strength, and the share of it the air here gives.
   local auth_sea = math.max(self.motion:sway_authority(), cfg.heading.min_sway_authority)
@@ -579,7 +740,20 @@ function M:step(s, now, dt, bank)
   local pending = util.ssq(thr_applied) / (thr_cap * thr_cap) - thr_f
   local T = 0
   local sway_force = nil
-  if pt then
+  -- One of two pushers dead: the other's thrust turns the hull (c_ty); the
+  -- RCS can only hold so much of that.
+  local pusher_out = realloc and #self.lay.groups.thrust == 2 and (dead.thrust_port or dead.thrust_stbd) or false
+  if pusher_out and not self.pusher_out then
+    -- The heading integral held the lone pusher's yaw until now; the feed
+    -- forward takes that over.
+    self.hdg.integ = 0
+  end
+  self.pusher_out = pusher_out
+  local c_ty = self.damage.ty.t[1]
+  if damaged then
+    self.spd:reset(s.v_fwd)
+    self.spd.phase = "OFF"
+  elseif pt then
     local f, sw = self.station:command(s, pt.x, pt.z, dt, now, self.spd.A, auth_sea, dens, thr_f, sw_now, pending, sw_set - sw_now)
     T = util.round(util.ssqrt(util.clamp(f, -1, 1)) * thr_cap)
     sway_force = sw
@@ -597,9 +771,15 @@ function M:step(s, now, dt, bank)
     -- Until the bow axis is confirmed, thrust along a wrong axis would run
     -- away: the pushers only probe (enough force for the bow to be learned).
     local fmax = (self.motion.frame_ok or self.bow_learned) and 1 or cfg.speed.probe_force
+    if pusher_out and math.abs(c_ty) >= 1e-6 then
+      fmax = math.min(fmax, cfg.damage.rcs_share * self.hdg:authority() / math.abs(c_ty))
+    end
     T = self.spd:command(s, dt, thr_cap, thr_applied, pending, fmax)
   end
-  out.thrust_port, out.thrust_stbd = T, T
+  self:put_thrust(out, T)
+  for _, id in ipairs(self.lay.groups.thrust) do
+    if gone[id] then out[id] = 0 end
+  end
   local holding = self.mode == "HOVER" or (self.mode == "NAV" and self.nav.phase ~= "TRANSIT")
   local deadzone = holding and cfg.heading.hover_deadzone or cfg.heading.cruise_deadzone
   -- Until the frame is confirmed (or learned), a wrong axis would make the
@@ -617,7 +797,29 @@ function M:step(s, now, dt, bank)
     self.hdg:reset()
     self.rcs_full_since = nil
   else
-    local u, sw = self.hdg:command(s, self.tgt.brg, dt, deadzone, sway, u_set - u_now)
+    local brg = self.tgt.brg
+    if realloc and (self.damage.impact_until or self.spin_stop) then
+      -- After a hit: stop the spin first (turn force only, toward zero yaw
+      -- rate, past the end of the hold if need be), then turn back to the
+      -- bearing from a fresh heading integral.
+      if self.spin_stop and math.abs(s.yaw_rate) < cfg.heading.settle_rate then
+        self.spin_stop = false
+        self.impact_settled = true
+        self.hdg:reset()
+      end
+      if self.spin_stop then
+        brg = s.hdg
+        sway = nil
+      elseif self.damage.impact_until then
+        sway = nil
+      end
+    end
+    local u, sw = self.hdg:command(s, brg, dt, deadzone, sway, u_set - u_now)
+    if not sway then sw = 0 end
+    if pusher_out and not damaged then
+      -- Feed forward the yaw the lone pusher makes.
+      u = util.clamp(u - c_ty * damage.live_thrust(bank, self.lay, dead, now) / self.hdg:authority(), -1, 1)
+    end
     -- Pulling at full and still off the bearing: the RCS can't hold this
     -- (e.g. thrust line too far off centre for the RCS cap).
     if math.abs(u) >= 0.99 and math.abs(self.hdg.err) > deadzone then
@@ -625,7 +827,7 @@ function M:step(s, now, dt, bank)
     else
       self.rcs_full_since = nil
     end
-    local rcs = heading.mix(u, sw, self.caps, cfg.actuator.rcs_min_rpm)
+    local rcs = heading.mix(u, sw, self.caps, cfg.actuator.rcs_min_rpm, gone)
     for _, id in ipairs(RCS) do out[id] = rcs[id] end
   end
 
@@ -644,7 +846,8 @@ function M:alerts(s, now)
   if self.frozen then list[#list + 1] = "SHIP NOT MOVING (CHUNK NOT TICKING?): CONTROL PAUSED" end
   if self.rcs_off then list[#list + 1] = "RCS OFF: HELM STEERS" end
   if self.mode == "DEBUG" then
-    list[#list + 1] = "DEBUG: ALL PROPS AT +" .. self.cfg.debug_rpm .. " RPM, LIFT TOO"
+    list[#list + 1] = "DEBUG: ALL PROPS AT +" .. self.cfg.debug_rpm .. " RPM, "
+      .. (self.level and "LIFT TOO" or "ELEVATION TOO")
   end
   local flying = M.FLYING[self.mode]
   if self.rcs_full_since and now - self.rcs_full_since > 3 then
@@ -674,9 +877,24 @@ function M:alerts(s, now)
   end
   if self.spd.pitch_hold then list[#list + 1] = "PITCH LIMIT: THRUST HELD" end
   if self.accel_limited_since and now - self.accel_limited_since > 2 then
-    list[#list + 1] = "PUSHERS AT CAP"
+    list[#list + 1] = #self.lay.groups.thrust == 2 and "PUSHERS AT CAP" or "REAR THRUST AT CAP"
   end
   if s and s.gs > self.cfg.speed.max + 1 then list[#list + 1] = "OVERSPEED" end
+  self.damage:alerts(list, now)
+  if self.cfg.damage.reallocate and self.gone then
+    if self:lift_gone() == 1 then list[#list + 1] = "LIFT ON THREE CORNERS" end
+    local rcs_out = 0
+    for _, id in ipairs(RCS) do
+      if self.gone[id] then rcs_out = rcs_out + 1 end
+    end
+    if rcs_out == 1 then
+      list[#list + 1] = "RCS ON THREE CORNERS"
+    elseif rcs_out > 1 then
+      list[#list + 1] = "RCS: " .. rcs_out .. " CORNERS OUT"
+    end
+    if self.pusher_out then list[#list + 1] = "ONE PUSHER OUT: THRUST LIMITED" end
+    if self.sinking then list[#list + 1] = "NOT ENOUGH LIFT: DESCENDING" end
+  end
   return list
 end
 
@@ -685,7 +903,7 @@ function M:saved()
   local f = self.tel.forward
   return {
     k = self.alt.k, A = self.spd.A, Dn = self.spd.Dn, yaw_b = h.yaw_b,
-    rcs_cap = self.caps.bow_port, thrust_cap = self.caps.thrust_port,
+    rcs_cap = self.lay.cap.rcs, thrust_cap = self.lay.cap.thrust,
     -- A confirmed config axis is kept too, so the levelling runs from the
     -- start of the next flight.
     bow = (self.bow_learned or self.motion.frame_ok) and { x = f.x, y = f.y, z = f.z } or nil,
@@ -708,7 +926,7 @@ function M:finish_check()
   local map = {}
   for corner, id in pairs(layout) do
     if corner ~= id then same = false end
-    map[corner] = self.cfg.motors[id].name
+    map[corner] = self.cfg.actuators[id].name
   end
   if same then
     self:log("RCS LAYOUT MATCHES CONFIG")
@@ -716,7 +934,7 @@ function M:finish_check()
     self.rcs_found = map
     for _, corner in ipairs(RCS) do
       if layout[corner] ~= corner then
-        self:log(corner:upper() .. " IS " .. self.cfg.motors[layout[corner]].label:match("^(%S+)"))
+        self:log(corner:upper() .. " IS " .. self.cfg.actuators[layout[corner]].label:match("^(%S+)"))
       end
     end
     self:log("RCS LAYOUT DIFFERS: TYPE 'rcs apply'")

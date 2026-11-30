@@ -52,7 +52,7 @@ function M.new(cfg, saved, thrust_cap, rcs_cap)
     seed = { f = seed.f * scale(saved.thrust_cap, thrust_cap), s = seed.s * scale(saved.rcs_cap, rcs_cap) }
   end
   local self = setmetatable({ c = cfg.station, ix = 0, iz = 0, hist = {}, win = nil, abs = {}, gain = {}, est = {},
-    seed = seed or {} }, M)
+    seed = seed or {}, follow = {} }, M)
   -- gain: each strength as a share of the speed or sway loop's belief (reported only; control uses abs).
   for _, k in ipairs(AXES) do self.gain[k] = 1 end
   return self
@@ -108,7 +108,7 @@ function M:observe(s, now, force)
   local hist = self.hist
   hist[#hist + 1] = { t = now, f = force.f, s = force.s }
   while #hist > 0 and hist[1].t < now - c.delay - 2 * c.learn_window do table.remove(hist, 1) end
-  -- A lost pusher or RCS motor (ap/actuators.lua group_lost): the modelled
+  -- A lost rear thruster or RCS actuator (ap/bank.lua group_lost): the modelled
   -- force no longer matches the props, so nothing is learned.
   if self.paused then
     self.win = nil
@@ -154,9 +154,25 @@ function M:command(s, x, z, dt, now, A, auth, dens, f_prop, sw_prop, pend_f, pen
     local lo, hi = c.min_gain * base, c.max_gain * base
     if not self.abs[k] then
       -- The strength from an earlier flight, else the speed or sway loop's.
-      self.abs[k] = util.clamp(self.seed[k] or base, lo, hi)
+      local seed = self.seed[k]
+      self.abs[k] = util.clamp(seed or base, lo, hi)
       self.seed[k] = nil
+      -- follow_until_learned (rsc6 family): a belief nothing was learned
+      -- against is not this axis' strength, so follow the loop's until the
+      -- windows pin it.
+      self.follow[k] = c.follow_until_learned and seed == nil or nil
       self.est[k] = rls.new({ self.abs[k], 0 }, { 4 * self.abs[k] ^ 2, 0.01 }, c.learn_forget)
+    elseif self.follow[k] then
+      local P, r = self.est[k].P, base / self.abs[k]
+      if P[1][1] < self.abs[k] ^ 2 then
+        -- The windows have pinned the strength (spread under half the
+        -- starting one): it is this axis' own from now on.
+        self.follow[k] = nil
+      else
+        -- Still about the loop's belief: follow it, the spread scaled along.
+        P[1][1], P[1][2], P[2][1] = P[1][1] * r * r, P[1][2] * r, P[2][1] * r
+        self.abs[k] = base
+      end
     end
     self.abs[k] = util.clamp(self.abs[k], lo, hi)
     self.est[k].t[1] = self.abs[k]

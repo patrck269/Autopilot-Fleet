@@ -59,28 +59,32 @@ function M.hit(lay, x, y)
   return nil
 end
 
--- Default formats per MFD: the first entry is shown.
-local DEFAULTS = {
-  { "PFD", "AP", "UFC" },
-  { "BOMB", "HSI", "ENG" },
-  { "HSI", "AP", "CAL" },
-  { "ENG", "CAL", "SYS" },
-  { "SYS", "UFC", "BOMB" },
-  { "CAL", "SYS", "ENG" },
-}
-
 -- displays: list of { name =, mon =, w =, h = }; pages: list of page tables.
 -- saved: { [monitor name] = { slots = {...}, sel = n } } or nil.
-function M.new(displays, pages, saved)
+-- defaults: default formats per MFD ({ { id, id, id }, ... }, cfg.mfd_defaults;
+-- the first entry is shown), used in turn by display 1, 2, ...
+function M.new(displays, pages, saved, defaults)
   local self = setmetatable({ displays = {}, pages = pages, by_id = {}, by_name = {} }, M)
   for _, p in ipairs(pages) do self.by_id[p.id] = p end
   for i, d in ipairs(displays) do
-    local def = DEFAULTS[(i - 1) % #DEFAULTS + 1]
+    local def = defaults[(i - 1) % #defaults + 1]
     local mfd = {
       index = i, name = d.name, mon = d.mon, w = d.w, h = d.h,
       lay = M.layout(d.w, d.h), canvas = canvas.new(d.w, d.h),
       slots = { def[1], def[2], def[3] }, sel = 1, menu = false, flash = nil,
     }
+    -- A default naming a page this ship does not have (BOMB without a bomb
+    -- bay) takes the first page the MFD does not hold.
+    for k = 1, 3 do
+      if not self.by_id[mfd.slots[k]] then
+        for _, p in ipairs(pages) do
+          if p.id ~= mfd.slots[1] and p.id ~= mfd.slots[2] and p.id ~= mfd.slots[3] then
+            mfd.slots[k] = p.id
+            break
+          end
+        end
+      end
+    end
     local s = saved and saved[d.name]
     if s and type(s.slots) == "table" and self.by_id[s.slots[1]] and self.by_id[s.slots[2]] and self.by_id[s.slots[3]] then
       mfd.slots = { s.slots[1], s.slots[2], s.slots[3] }
@@ -210,7 +214,7 @@ function M:side_buttons(d, ctx)
     return list
   end
   local page = self.by_id[self:shown(d)]
-  return page.osb and page.osb(ctx) or {}
+  return page.osb and page.osb(ctx, d) or {}
 end
 
 function M:bottom_buttons(d)

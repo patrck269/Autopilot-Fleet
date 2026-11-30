@@ -51,10 +51,10 @@ function M:observe(s, thrust, sway, now)
 
   local d = util.clamp((s.rho or self.sea) / self.sea, 0.05, 2)
   local mf, msw = w.f / w.n * d, w.sw / w.n * d
-  -- Too little force to learn from: sideways the same absolute force as 5%
-  -- at 2000 RPM (15000 RPM cap), fore/aft half the bow-vote force.
+  -- Too little force to learn from: sideways motion_min_sway (preset),
+  -- fore/aft half the bow-vote force.
   local c = self.cfg.frame
-  if math.abs(mf) < c.vote_force / 2 and math.abs(msw) < 0.0009 then return end
+  if math.abs(mf) < c.vote_force / 2 and math.abs(msw) < self.cfg.motion_min_sway then return end
   local aw = { x = (s.vx - w.vx) / span, y = (s.vy - w.vy) / span, z = (s.vz - w.vz) / span }
   local a1, a2 = self.tel.plane(util.rotate_inv(s.q, aw))
   self.fit[1]:update({ mf, msw, -w.v1 / w.n }, a1)

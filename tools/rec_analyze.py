@@ -13,8 +13,8 @@ Prints:
                            first time the heading is within 2 deg (a commanded
                            turn is not sway)
   HDG_AFTER_PUSHER <share> share of heading corrections starting in HOVER with
-                           a pusher RPM change in the 2 s before
-  HDG_AFTER_LIFT <share>   the same for any lift corner RPM change
+                           a rear thrust RPM change in the 2 s before
+  HDG_AFTER_LIFT <share>   the same for any lift RPM change
   FROZEN_ROWS <count>      rows whose x, y, z, vx, vy, vz all equal the row
                            before (the ship was not ticking); PHANTOM_VELOCITY
                            does not count them
@@ -23,8 +23,17 @@ import csv
 import math
 import sys
 
-LIFT = ("lbp", "lbs", "lsp", "lss")
-PUSHERS = ("pp", "ps")
+# Lift and rear thrust columns: four lift corners or one lift, two pushers
+# or one rear thruster, whichever the recording's header has.
+LIFT_COLUMNS = (("lbp", "lbs", "lsp", "lss"), ("lift",))
+THRUST_COLUMNS = (("pp", "ps"), ("thr",))
+
+
+def columns(rows, choices):
+    for cols in choices:
+        if rows and all(c in rows[0] for c in cols):
+            return cols
+    return ()
 
 
 def num(text):
@@ -149,8 +158,8 @@ def main():
     print("PHANTOM_VELOCITY " + ("yes" if phantom(rows) else "no"))
     print("ALT_P2P " + fmt(worst_p2p(rows, alt_keep, "tgt_alt", alt_err)))
     print("HDG_P2P " + fmt(worst_p2p(rows, lambda r: r["mode"] == "HOVER", "tgt_brg", hdg_err, settled=2.0)))
-    print("HDG_AFTER_PUSHER " + fmt(after(rows, PUSHERS)))
-    print("HDG_AFTER_LIFT " + fmt(after(rows, LIFT)))
+    print("HDG_AFTER_PUSHER " + fmt(after(rows, columns(rows, THRUST_COLUMNS))))
+    print("HDG_AFTER_LIFT " + fmt(after(rows, columns(rows, LIFT_COLUMNS))))
     print("FROZEN_ROWS " + str(sum(1 for i in range(len(rows)) if frozen(rows, i))))
 
 

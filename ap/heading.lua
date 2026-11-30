@@ -49,6 +49,7 @@
 -- + 0.2 m/s is pushing the wrong way (RCS corners mislabelled, or the bow
 -- axis wrong): sway_growing is set for an alert. The brake keeps running.
 local util = require("ap.util")
+local layout = require("ap.layout")
 local rls = require("ap.rls")
 
 local M = {}
@@ -65,7 +66,7 @@ function M.new(cfg, saved, sea_rho)
     -- Authority is defined at full normalised force. Preserve an old
     -- calibration when the RPM cap changes: prop force scales with RPM^2.
     local old_cap = util.finite(saved.rcs_cap) and saved.rcs_cap > 0 and saved.rcs_cap or 1000
-    local new_cap = cfg.motors.bow_port.cap
+    local new_cap = layout.of(cfg).cap.rcs
     local b = saved.yaw_b * (new_cap / old_cap) ^ 2
     -- Past the maximum it was learned from noise: start again from the guess.
     if b >= c.min_authority and b <= c.max_authority then
@@ -151,7 +152,11 @@ function M:command(s, bearing, dt, deadzone, sway, pending)
   -- the hull also pushes it sideways (a 140 deg turn in place moved it 30
   -- blocks in game), so the turn slows to turn_yield_rate and the sideways
   -- force gets first call on the RCS.
-  local yielding = sway ~= nil and math.abs(sway.drift - (sway.target or 0)) > c.turn_yield_drift
+  -- With turn_yield_speed set (rsc6 family) only below that forward speed:
+  -- turning in place. A cruise turn slides by design.
+  local yielding = sway ~= nil
+    and (c.turn_yield_speed == nil or math.abs(s.v_fwd) < c.turn_yield_speed)
+    and math.abs(sway.drift - (sway.target or 0)) > c.turn_yield_drift
   local max_rate = yielding and math.min(c.max_rate, c.turn_yield_rate) or c.max_rate
 
   if self.active then
@@ -259,13 +264,45 @@ function M.applied(rpm, caps)
   return (bs + sp - bp - ss) / 2, (bs + ss - bp - sp) / 2
 end
 
+-- Force signs of each corner: turn (right +) and sway (starboard +).
+local SIGNS = {
+  bow_stbd = { 1, 1 }, stern_port = { 1, -1 }, bow_port = { -1, -1 }, stern_stbd = { -1, 1 },
+}
+local function corner_at(su, ss)
+  for id, k in pairs(SIGNS) do
+    if k[1] == su and k[2] == ss then return id end
+  end
+end
+
 -- Map turn and sway forces to the four pullers' RPM (pull only). Corners
--- under min_rpm are sent as 0.
-function M.mix(u, sw, caps, min_rpm)
+-- under min_rpm are sent as 0. gone: set of corners that are dead or gone
+-- (damage tolerance, or nil). With one gone (X) the other three make what
+-- they can, heading first: a request that needs X becomes a turn with an
+-- equal sideways force away from it (the sideways part toward X is cut).
+function M.mix(u, sw, caps, min_rpm, gone)
   local force = {
     bow_stbd = u + sw, stern_port = u - sw,
     bow_port = -u - sw, stern_stbd = sw - u,
   }
+  local out_ids = {}
+  for id in pairs(SIGNS) do
+    if gone and gone[id] then out_ids[#out_ids + 1] = id end
+  end
+  if #out_ids == 1 then
+    local X = out_ids[1]
+    local su, ss = SIGNS[X][1], SIGNS[X][2]
+    local O, A, B = corner_at(-su, -ss), corner_at(su, -ss), corner_at(-su, ss)
+    local U, S = 2 * u * su, 2 * sw * ss
+    if U + S > 0 then S = -U end
+    force = { [X] = 0, [O] = -(U + S) / 2 }
+    if U >= S then
+      force[A], force[B] = (U - S) / 2, 0
+    else
+      force[A], force[B] = 0, (S - U) / 2
+    end
+  elseif #out_ids > 1 then
+    for _, id in ipairs(out_ids) do force[id] = 0 end
+  end
   local rpm = {}
   for id, f in pairs(force) do
     local r = math.sqrt(util.clamp(f, 0, 1)) * caps[id]

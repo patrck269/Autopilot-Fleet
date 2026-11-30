@@ -1,13 +1,13 @@
--- Bomb bay on the flight computer: wraps the redstone relays, keeps the
--- record of used bombs and the salvo size on disk, and turns bay commands
--- into ap/bombs.lua calls. Trigger relays are 13..58 (one bomb each), the
--- door relay is 59.
+-- Bomb bays on the flight computer: wraps the bays' redstone relays (from
+-- the ship profile), keeps the record of used bombs and the salvo size on
+-- disk ({ used = { slot keys }, size = n|"all" }), and turns bay commands
+-- into ap/bombs.lua calls.
 local bombs = require("ap.bombs")
 
 local M = {}
 M.__index = M
 
-local FIRST, LAST = 13, 58
+local SIDES = { "top", "bottom", "left", "right", "front", "back" }
 
 local function size_ok(sizes, v)
   for _, s in ipairs(sizes) do
@@ -16,22 +16,25 @@ local function size_ok(sizes, v)
   return false
 end
 
-local function sorted_used(b)
-  local ids = {}
-  for id = FIRST, LAST do
-    if b.used[id] then ids[#ids + 1] = id end
+local function sizes_text(sizes)
+  local parts = {}
+  for i, s in ipairs(sizes) do parts[i] = tostring(s) end
+  if #parts > 1 then
+    return table.concat(parts, ", ", 1, #parts - 1) .. " or " .. parts[#parts]
   end
-  return ids
+  return parts[1] or ""
 end
 
 -- cfg: full config. P: peripheral API. store: ap/store.lua.
 function M.new(cfg, P, store)
+  local idx = bombs.index(cfg.bays)
   local self = setmetatable({
     cfg = cfg.bombs,
     file = cfg.bomb_file,
     P = P,
     store = store,
-    b = bombs.new(),
+    idx = idx,
+    b = bombs.new(idx),
     relays = {},
     preview = nil,
     preview_key = nil,
@@ -39,11 +42,11 @@ function M.new(cfg, P, store)
   local saved = store.load(self.file)
   if type(saved) == "table" and type(saved.used) == "table" and size_ok(self.cfg.sizes, saved.size) then
     local ok = true
-    for _, id in ipairs(saved.used) do
-      if type(id) ~= "number" or id ~= math.floor(id) or id < FIRST or id > LAST then ok = false end
+    for _, key in ipairs(saved.used) do
+      if type(key) ~= "string" or not idx.by_key[key] then ok = false end
     end
     if ok then
-      for _, id in ipairs(saved.used) do self.b.used[id] = true end
+      for _, key in ipairs(saved.used) do self.b.used[key] = true end
       self.b.size = saved.size
     end
   end
@@ -53,8 +56,8 @@ end
 -- Wrap every present relay; a missing one (or another block type) is nil.
 function M:scan()
   local P = self.P
-  for id = FIRST, self.cfg.door_relay do
-    local name = self.cfg.relay_prefix .. id
+  self.relays = {}
+  for _, name in ipairs(bombs.relay_names(self.idx)) do
     local present = P.isPresent(name)
     if present and P.hasType then
       local ok, yes = pcall(P.hasType, name, "redstone_relay")
@@ -62,99 +65,152 @@ function M:scan()
     elseif present then
       present = P.getType(name) == "redstone_relay"
     end
-    self.relays[id] = present and P.wrap(name) or nil
+    self.relays[name] = present and P.wrap(name) or nil
   end
   self.preview_key = nil
 end
 
--- Every trigger off and the doors closed: nothing left firing or open by a
--- restart.
+-- Every trigger off and every bay's doors closed: nothing left firing or
+-- open by a restart.
 function M:safe()
-  local closed = bombs.door_signal(self.cfg, false)
-  for id = FIRST, self.cfg.door_relay do
-    local r = self.relays[id]
+  local function out(name, value)
+    local r = self.relays[name]
     if r then
-      local value = id == self.cfg.door_relay and closed or false
-      for _, side in ipairs({ "top", "bottom", "left", "right", "front", "back" }) do
-        pcall(r.setOutput, side, value)
-      end
+      for _, side in ipairs(SIDES) do pcall(r.setOutput, side, value) end
     end
+  end
+  for _, bay in ipairs(self.idx.bays) do
+    for _, d in ipairs(bay.doors) do out(d.relay, not d.open_signal) end
+  end
+  for _, s in ipairs(self.idx.slots) do
+    for _, r in ipairs(s.relays) do out(r, false) end
   end
 end
 
+function M:used_keys()
+  local keys = {}
+  for _, s in ipairs(self.idx.slots) do
+    if self.b.used[s.key] then keys[#keys + 1] = s.key end
+  end
+  return keys
+end
+
 function M:save()
-  self.store.save(self.file, { used = sorted_used(self.b), size = self.b.size })
+  self.store.save(self.file, { used = self:used_keys(), size = self.b.size })
+end
+
+-- Bay number for a command's bay name: nil for none given, false and the
+-- reply for an unknown name.
+local function which(self, name)
+  if name == nil then return nil end
+  local i = bombs.find_bay(self.idx, name)
+  if not i then return false, "no bay named " .. tostring(name) end
+  return i
 end
 
 -- Handle a bay command. s: latest telemetry. Returns ok, text.
+--   doors { state = "open"|"close", bay = name|nil } (a plain "open" or
+--         "close" is accepted too); no bay: every bay with doors
+--   drop  bay name or nil; salvo n|"all"; reload bay name or nil
 function M:command(c, v, s, now)
-  local b, cfg = self.b, self.cfg
-  local door = self.relays[cfg.door_relay]
+  local b, cfg, idx = self.b, self.cfg, self.idx
   if c == "doors" then
-    if v == "open" then
-      if not door then return false, "doors relay missing" end
-      bombs.open_doors(b, now, door, cfg)
-      return true, "doors open"
-    elseif v == "close" then
-      local ok, reason = bombs.close_doors(b, door, cfg)
-      if not ok then return false, reason end
-      return true, "doors closed"
+    if type(v) == "string" then v = { state = v } end
+    if type(v) ~= "table" or (v.state ~= "open" and v.state ~= "close") then
+      return false, "doors open|close [bay]"
     end
-    return false, "doors open | doors close"
+    local one, err = which(self, v.bay)
+    if one == false then return false, err end
+    local targets = {}
+    for i, bay in ipairs(idx.bays) do
+      if (one == nil or one == i) and #bay.doors > 0 then targets[#targets + 1] = i end
+    end
+    if #targets == 0 then
+      return false, one and ("bay " .. idx.bays[one].name .. " has no doors") or "no bay has doors"
+    end
+    if v.state == "open" then
+      for _, i in ipairs(targets) do
+        if not bombs.doors_present(idx, i, self.relays) then return false, "doors relay missing" end
+      end
+      for _, i in ipairs(targets) do bombs.open_doors(b, now, idx, i, self.relays) end
+      return true, "doors open"
+    end
+    if b.pulse ~= nil then return false, "drop in progress" end
+    for _, i in ipairs(targets) do bombs.close_doors(b, idx, i, self.relays) end
+    return true, "doors closed"
   elseif c == "drop" then
-    local ids, reason = bombs.drop(b, now, s and s.y, self.relays, cfg, function() self:save() end)
+    local one, err = which(self, v)
+    if one == false then return false, err end
+    local keys, reason = bombs.drop(b, now, s and s.y, idx, self.relays, cfg, one, function() self:save() end)
     self.preview_key = nil
-    if not ids then return false, reason end
-    return true, "dropped " .. table.concat(ids, ",")
+    if not keys then return false, reason end
+    return true, "dropped " .. table.concat(keys, ",")
   elseif c == "salvo" then
-    if not size_ok(cfg.sizes, v) then return false, "salvo must be 1, 3, 5, 10 or all" end
+    if not size_ok(cfg.sizes, v) then return false, "salvo must be " .. sizes_text(cfg.sizes) end
     b.size = v
     self:save()
     return true, "salvo " .. tostring(v)
   elseif c == "reload" then
-    local ok, reason = bombs.reload(b)
+    local one, err = which(self, v)
+    if one == false then return false, err end
+    local ok, reason = bombs.reload(b, idx, one)
     if not ok then return false, reason end
     self.preview_key = nil
     self:save()
-    return true, "bombs reloaded"
+    return true, one and ("bay " .. idx.bays[one].name .. " reloaded") or "bombs reloaded"
   end
   return false, "unknown bay command " .. tostring(c)
 end
 
 -- Ends trigger pulses and closes the doors when due. Call every loop.
 function M:update(now)
-  bombs.update(self.b, now, self.relays, self.relays[self.cfg.door_relay], self.cfg)
+  bombs.update(self.b, now, self.idx, self.relays, self.cfg)
 end
 
 -- Bay state for the displays. y: current altitude.
 function M:status(now, y)
-  local b, cfg = self.b, self.cfg
-  local available = bombs.available(b, self.relays)
-  local used = sorted_used(b)
+  local b, cfg, idx = self.b, self.cfg, self.idx
+  local available = bombs.available(b, idx, self.relays)
+  local used = self:used_keys()
   -- A 10-bomb selection is too slow to run every status: cache it until the
-  -- salvo size, the used bombs or the relays change.
-  local key = tostring(b.size) .. ":" .. table.concat(used, ",")
+  -- salvo size, the used bombs, the ready bays or the relays change.
+  local reason, ready = bombs.check(b, now, y, idx, self.relays, cfg)
+  local ready_keys = {}
+  for i in pairs(ready or {}) do ready_keys[#ready_keys + 1] = i end
+  table.sort(ready_keys)
+  local key = tostring(b.size) .. ":" .. table.concat(used, ",") .. ":" .. table.concat(ready_keys, ",")
   if key ~= self.preview_key then
     self.preview_key = key
-    local ids, why = bombs.select(available, b.size)
-    self.preview, self.preview_why = ids or {}, (not ids) and why or nil
+    local pool = ready and bombs.available(b, idx, self.relays, ready) or available
+    local keys, why = bombs.select(idx, pool, b.size)
+    self.preview, self.preview_why = keys or {}, (not keys) and why or nil
   end
-  local door_present = self.relays[cfg.door_relay] ~= nil
-  local reason = bombs.check(b, now, y, door_present, cfg) or self.preview_why
-  local used_map, present = {}, {}
-  for _, id in ipairs(used) do used_map[id] = true end
-  for id = FIRST, LAST do present[id] = self.relays[id] ~= nil end
+  local list = {}
+  for i, bay in ipairs(idx.bays) do
+    local d = b.doors[i]
+    local slots = {}
+    for _, n in ipairs(bay.slots) do
+      local sl = idx.slots[n]
+      slots[#slots + 1] = { key = sl.key, x = sl.x, y = sl.y, used = b.used[sl.key] == true,
+        present = bombs.slot_present(sl, self.relays) }
+    end
+    list[i] = {
+      name = bay.name,
+      has_doors = #bay.doors > 0,
+      door_present = bombs.doors_present(idx, i, self.relays),
+      doors_open = d.open,
+      door_open_for = d.open and d.opened_at and (now - d.opened_at) or nil,
+      slots = slots,
+    }
+  end
   return {
-    left = #available,
     size = b.size,
-    doors_open = b.doors_open,
-    door_open_for = b.doors_open and b.opened_at and (now - b.opened_at) or nil,
-    reason = reason,
-    preview = self.preview,
-    used = used_map,
-    present = present,
-    door_present = door_present,
     sizes = cfg.sizes,
+    reason = reason or self.preview_why,
+    preview = self.preview,
+    total = #idx.slots,
+    left = #available,
+    list = list,
   }
 end
 
