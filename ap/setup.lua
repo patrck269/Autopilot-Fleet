@@ -231,10 +231,10 @@ function M.downstream(io, driver)
 end
 
 ------------------------------------------------------------------ weapons
--- Every weapon relay is typed by name; it must be a redstone_relay
--- peripheral and may be used once in the whole ship (door, slot, flare or
--- pod). relays: { [name] = true } of the scanned relays; used: the names
--- taken so far (filled in as answers are accepted).
+-- Every weapon relay (and the anchor's) is typed by name; it must be a
+-- redstone_relay peripheral and may be used once in the whole ship (door,
+-- slot, flare, pod or anchor). relays: { [name] = true } of the scanned
+-- relays; used: the names taken so far (filled in as answers are accepted).
 
 local function split_names(a)
   local list = {}
@@ -375,7 +375,8 @@ local function ask_bay(io, i, relays, used, names, last)
   return bay
 end
 
--- Bays, flares and rocket pods: bays, flares, pods (lists, maybe empty).
+-- Bays, flares, rocket pods and the anchor: bays, flares, pods (lists, maybe
+-- empty), anchor ({ relay } or nil).
 function M.weapons(io, found)
   local relays, used = {}, {}
   for _, n in ipairs(found.redstone_relay) do relays[n] = true end
@@ -403,7 +404,13 @@ function M.weapons(io, found)
     pod.pitch = M.ask(io, "Pitch (deg above the deck): ", number_in(-90, 90))
     pods[i] = pod
   end
-  return bays, flares, pods
+  -- A powered Eureka anchor holds the ship: the relay powers it directly.
+  local anchor = ask_relays(io, "Anchor relay (Eureka anchor; empty = none): ", relays, used, function(a)
+    local list = split_names(a)
+    if #list > 1 then return nil, "one relay name, or empty" end
+    return list
+  end)[1]
+  return bays, flares, pods, anchor and { relay = anchor } or nil
 end
 
 -- The ids in profile order: lift, RCS, thrust.
@@ -479,6 +486,9 @@ function M.render(p)
     add(string.format("    { name = %q, relay = %q, yaw = %.15g, pitch = %.15g },", pod.name, pod.relay, pod.yaw, pod.pitch))
   end
   add("  },")
+  if p.anchor then
+    add(string.format("  anchor = { relay = %q },", p.anchor.relay))
+  end
   add("  damage = { reallocate = false },")
   add("  tuning = {},")
   add("}")
@@ -506,7 +516,7 @@ function M.run(io, per, name, computer_id)
   end
   local gauges = M.gauges(io, driver, found)
   local downstream = M.downstream(io, driver)
-  local bays, flares, pods = M.weapons(io, found)
+  local bays, flares, pods, anchor = M.weapons(io, found)
   return {
     name = name,
     draft = true,
@@ -520,6 +530,7 @@ function M.run(io, per, name, computer_id)
     bays = bays,
     flares = flares,
     pods = pods,
+    anchor = anchor,
     damage = { reallocate = false },
     tuning = {},
   }

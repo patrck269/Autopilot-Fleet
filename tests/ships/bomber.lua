@@ -25,7 +25,8 @@ return {
   -- rows (y 1 = bow end). The door relay closes the doors when powered.
   -- Its origin (the x = 0, y = 0 point) is the model hull's shipyard
   -- origin, the centre of mass. Bay SPECIAL: two nuclear slots of two
-  -- relays each, no doors. One flare relay; two rocket pods along the bow.
+  -- relays each, no doors. One flare relay; two rocket pods along the bow;
+  -- a Eureka anchor on relay 93.
   bays = {
     {
       name = "MAIN",
@@ -94,6 +95,7 @@ return {
     { name = "L", relay = "redstone_relay_91", yaw = 0, pitch = 0 },
     { name = "R", relay = "redstone_relay_92", yaw = 0, pitch = 0 },
   },
+  anchor = { relay = "redstone_relay_93" },
   damage = { reallocate = false },
   tuning = {},
 }

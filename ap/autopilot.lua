@@ -34,6 +34,8 @@ M.MODES = { STBY = true, HOVER = true, CRUISE = true, NAV = true, KILL = true, D
 -- Modes in which the autopilot flies the hull.
 M.FLYING = { HOVER = true, CRUISE = true, NAV = true }
 local RCS = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
+-- The reply to a flying command while a Eureka anchor holds the ship.
+local ANCHORED = "anchored: type 'anchor off' first"
 -- Held tilt: acceleration (m/s^2) the pushers' or the RCS's props may lag
 -- what the tilt asks of them before the attitude target waits for them.
 local ALLOC_LAG = 0.1
@@ -94,6 +96,7 @@ function M.new(cfg, saved, sea_rho, tel, opts)
     events = {},
     lost = { lift = false, thrust = false, rcs = false }, -- motor groups with a motor gone (set each step)
     lift_now = 0,      -- collective lift RPM on the motors at the last step
+    anchored = false,  -- a Eureka anchor holds the ship static (ap/anchor.lua): the flying modes are refused
     target = nil,      -- weapons target { x, z, y } (block; ap/weapons.lua), not saved
     aim_deadzone = nil, -- set while a rocket attack aims: the heading is held this finely
   }, M)
@@ -199,6 +202,7 @@ end
 -- Start NAV on list (legs), or with dock = true hold list[1] by translation
 -- alone. Returns ok, message.
 function M:start_nav(list, s, dock)
+  if self.anchored then return false, ANCHORED end
   if self.rcs_off then return false, "rcs is off: type 'rcs on' first" end
   if self.alt.grounded then return false, "lift off first: hover, then goto" end
   if not (self.motion.frame_ok or self.bow_learned) then
@@ -334,6 +338,7 @@ function M:command(msg, s)
   if c == "mode" then
     if not M.MODES[v] then return false, "unknown mode " .. tostring(v) end
     if s == nil and M.FLYING[v] then return false, "no telemetry" end
+    if self.anchored and M.FLYING[v] then return false, ANCHORED end
     if v == "NAV" and self.mode ~= "NAV" then return false, "nav needs a destination: goto or route go" end
     self:engage(v, s)
     return true, "mode " .. v
@@ -1130,6 +1135,7 @@ end
 function M:alerts(s, now)
   local list = {}
   if self.mode == "KILL" then list[#list + 1] = "KILL: ALL THRUST CUT" end
+  if self.anchored then list[#list + 1] = "ANCHORED: TYPE 'anchor off' TO RELEASE" end
   if self.frozen then list[#list + 1] = "SHIP NOT MOVING (CHUNK NOT TICKING?): CONTROL PAUSED" end
   if self.rcs_off then list[#list + 1] = "RCS OFF: HELM STEERS" end
   if self.mode == "DEBUG" then

@@ -88,7 +88,8 @@ function M.run(cfg, opts)
 
   local last_s = tel.read()
   -- A reboot in the air leaves the lift spinning: take over in HOVER at the
-  -- current altitude instead of letting the hull drift.
+  -- current altitude instead of letting the hull drift. Anchored (the relay
+  -- says so), the ship stays in STBY: 'anchor off' takes over.
   local lift = bank:effective("lift")
   if lift > 0 then
     -- Seed the hover from the lift only without a saved calibration: a ship
@@ -97,8 +98,10 @@ function M.run(cfg, opts)
     if math.abs(last_s.vy) < 0.5 and not (saved and saved.k) and not bank:group_lost("lift") then
       ap.alt:seed_from_hover(lift, last_s.rho)
     end
-    ap.tgt.alt = util.round(last_s.y)
-    ap:engage("HOVER", last_s)
+    if not ap.anchored then
+      ap.tgt.alt = util.round(last_s.y)
+      ap:engage("HOVER", last_s)
+    end
   end
 
   local gauges = { rpm = nil, su = nil, cap = nil }

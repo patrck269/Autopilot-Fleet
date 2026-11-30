@@ -47,8 +47,9 @@ end
 -- profile): { bays = { { name, origin, doors = { { relay, open_signal } }, slots = { n } } },
 -- slots = { { key, relays, bay, n, x, y, kind } } in listing order, by_key,
 -- centre = { x, y } (mean bomb slot position: nukes do not count) }.
--- extra: { flares = { relay names }, pods = { { name, relay, yaw, pitch } } }
--- or nil; their relays count toward "listed once in the whole ship".
+-- extra: { flares = { relay names }, pods = { { name, relay, yaw, pitch } },
+-- anchor = { relay, on_signal } } or nil; their relays count toward "listed
+-- once in the whole ship".
 function M.index(bays, extra)
   local idx = { bays = {}, slots = {}, by_key = {}, centre = { x = 0, y = 0 } }
   local seen = {}
@@ -105,6 +106,13 @@ function M.index(bays, extra)
         error("rocket pod " .. i .. " needs name, relay, yaw and pitch", 0)
       end
       claim(p.relay)
+    end
+    local a = extra.anchor
+    if a ~= nil then
+      if type(a) ~= "table" or type(a.relay) ~= "string" or (a.on_signal ~= nil and type(a.on_signal) ~= "boolean") then
+        error("anchor needs relay (and on_signal true or false)", 0)
+      end
+      claim(a.relay)
     end
   end
   local sx, sy, n = 0, 0, 0

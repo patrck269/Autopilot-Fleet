@@ -148,8 +148,9 @@ function M.build(profile, role, lenient)
     }
   end
   cfg.gauges = copy(profile.gauges)
-  -- Raises on a malformed bay, flare list or rocket pod, or a relay used twice.
-  require("ap.bombs").index(profile.bays, { flares = profile.flares, pods = profile.pods })
+  -- Raises on a malformed bay, flare list, rocket pod or anchor, or a relay
+  -- used twice.
+  require("ap.bombs").index(profile.bays, { flares = profile.flares, pods = profile.pods, anchor = profile.anchor })
   cfg.bays = copy(profile.bays or {})
   cfg.monitors = copy(profile.monitors or {})
   cfg.monitor_min_blocks = copy(profile.monitor_min_blocks)
@@ -158,6 +159,7 @@ function M.build(profile, role, lenient)
   cfg.features = merge(cfg.features or {}, profile.features or {})
   cfg.flares = copy(profile.flares or {})
   cfg.pods = copy(profile.pods or {})
+  cfg.anchor = copy(profile.anchor)
 
   if role == nil then
     local id = computer_id()

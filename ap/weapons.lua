@@ -1,13 +1,15 @@
 -- Weapons on the flight computer: the bomb bays (ap/bombbay.lua), flares
 -- (ap/flares.lua), the target, precision drops (ap/ccrp.lua) and rocket
--- attacks (ap/rockets.lua). Owns every weapon relay of the ship profile.
--- The flight program calls command() for the commands in COMMANDS, step()
--- every control step, tick() every game tick (flares) and status().
+-- attacks (ap/rockets.lua); also the anchor (ap/anchor.lua). Owns every
+-- relay of the ship profile. The flight program calls command() for the
+-- commands in COMMANDS, step() every control step, tick() every game tick
+-- (flares) and status().
 local util = require("ap.util")
 local bombbay = require("ap.bombbay")
 local flaresmod = require("ap.flares")
 local ccrpmod = require("ap.ccrp")
 local rocketsmod = require("ap.rockets")
+local anchormod = require("ap.anchor")
 
 local M = {}
 M.__index = M
@@ -19,6 +21,7 @@ M.COMMANDS = {
   target = true, target_clear = true,
   ccrp = true, ccrp_arm = true, ccrp_confirm = true, ccrp_off = true,
   rockets = true, rockets_arm = true, rockets_off = true, rocket_trim = true,
+  anchor_on = true, anchor_off = true,
 }
 local BAY = { doors = true, drop = true, salvo = true, reload = true, nuke = true, nuke_confirm = true }
 
@@ -32,7 +35,8 @@ function M.new(cfg, P, store, ap, tel)
     flares = flaresmod.new(cfg.flares),
     ccrp = ccrpmod.new(cfg, ap, tel),
     rockets = rocketsmod.new(cfg, ap),
-    relays = {}, -- flare and pod relays: name -> wrapped (nil when missing)
+    anchor = anchormod.new(cfg, ap),
+    relays = {}, -- flare, pod and anchor relays: name -> wrapped (nil when missing)
   }, M)
   if self.bay then self.bay.flares = self.flares end
   return self
@@ -45,6 +49,7 @@ function M:scan()
   local names = {}
   for _, r in ipairs(self.cfg.flares) do names[#names + 1] = r end
   for _, p in ipairs(self.cfg.pods) do names[#names + 1] = p.relay end
+  if self.cfg.anchor then names[#names + 1] = self.cfg.anchor.relay end
   self.relays = {}
   for _, name in ipairs(names) do
     local present = P.isPresent(name)
@@ -58,9 +63,10 @@ function M:scan()
   end
   self.flares:set_relays(self.relays)
   self.rockets:set_relays(self.relays)
+  if self.cfg.anchor then self.anchor:set_relay(self.relays[self.cfg.anchor.relay]) end
 end
 
--- Nothing firing or open after a restart.
+-- Nothing firing or open after a restart (the anchor stays as it is).
 function M:safe()
   if self.bay then self.bay:safe() end
   self.flares:stop()
@@ -113,6 +119,8 @@ function M:command(c, v, s, now)
   elseif c == "rockets" or c == "rockets_arm" or c == "rockets_off" or c == "rocket_trim" then
     if c == "rockets" and self.ccrp:active() then return false, "precision drop active: ccrp off first" end
     return self.rockets:command(c, v, s, now)
+  elseif c == "anchor_on" or c == "anchor_off" then
+    return self.anchor:command(c, s)
   end
   return false, "unknown weapon command " .. tostring(c)
 end

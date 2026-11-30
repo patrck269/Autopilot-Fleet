@@ -40,6 +40,7 @@ M.HELP = {
   "rockets X Z Y [radius] [count]  aim (HOVER)",
   "rockets arm|off  fire the rounds / stop",
   "rocket trim <f>  rocket range factor 0.5..2",
+  "anchor [on|off]  Eureka anchor: hold / release",
 }
 
 -- The help lines that fit a view of size rows starting at line top, with top
@@ -170,6 +171,11 @@ function M.parse(line)
     local n = tonumber(words[2])
     if (words[2] ~= nil and n == nil) or words[3] ~= nil then return nil, "flare [seconds]" end
     return { c = "flare", v = n }
+  end
+  if head == "anchor" then
+    local sub = words[2] or "on"
+    if (sub == "on" or sub == "off") and words[3] == nil then return { c = "anchor_" .. sub } end
+    return nil, "anchor | anchor on | anchor off"
   end
   if head == "target" then
     if words[2] == "clear" and words[3] == nil then return { c = "target_clear" } end

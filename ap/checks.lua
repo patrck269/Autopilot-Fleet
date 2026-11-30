@@ -119,6 +119,9 @@ function M.flight(cfg, env, role)
   for _, p in ipairs(cfg.pods or {}) do
     if not relay_present(p.relay) then warnings[#warnings + 1] = "Missing rocket pod relay " .. p.relay end
   end
+  if cfg.anchor and not relay_present(cfg.anchor.relay) then
+    warnings[#warnings + 1] = "Missing anchor relay " .. cfg.anchor.relay
+  end
   return errors, warnings
 end
 

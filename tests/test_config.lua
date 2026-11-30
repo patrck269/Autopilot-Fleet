@@ -42,6 +42,10 @@ do
     "ship profile: driver rsc supports one lift controller", "both")
   refused("an unknown actuator", function(p) p.actuators.foo = { name = "x", cap = 1 } end,
     "ship profile: unknown actuator foo", "both")
+  refused("an anchor without a relay name", function(p) p.anchor = { relay = 93 } end,
+    "anchor needs relay (and on_signal true or false)", "both")
+  refused("the anchor on the flare relay", function(p) p.anchor = { relay = p.flares[1] } end,
+    "bomb relay " .. bomber().flares[1] .. " is listed twice", "both")
 end
 
 print("C2. No role for this computer")

@@ -112,18 +112,22 @@ for id, c in pairs(cfg.actuators) do
   fake[c.name] = { "electric_motor", w.devices[id] }
 end
 -- Relays log every output change: relay_log[id] = { { t, side, value }, ... }
--- (13..58 bombs, 59 doors, 80..83 the two nukes, 90 flares, 91/92 pods).
+-- (13..58 bombs, 59 doors, 80..83 the two nukes, 90 flares, 91/92 pods,
+-- 93 the anchor) and keep their outputs (getOutput).
 local relay_log = {}
 local RELAY_IDS = {}
 for id = 13, 59 do RELAY_IDS[#RELAY_IDS + 1] = id end
-for _, id in ipairs({ 80, 81, 82, 83, 90, 91, 92 }) do RELAY_IDS[#RELAY_IDS + 1] = id end
+for _, id in ipairs({ 80, 81, 82, 83, 90, 91, 92, 93 }) do RELAY_IDS[#RELAY_IDS + 1] = id end
 for _, id in ipairs(RELAY_IDS) do
   relay_log[id] = {}
+  local out = {}
   fake["redstone_relay_" .. id] = { "redstone_relay", {
     setOutput = function(side, value)
       local log = relay_log[id]
       log[#log + 1] = { os.clock(), side, value }
+      out[side] = value
     end,
+    getOutput = function(side) return out[side] == true end,
   } }
 end
 fake.back = { "modem", modem }
@@ -735,6 +739,21 @@ local function weapons_script()
   check(changes_90 >= 6 * 10, "the flare relay switches about every tick for 1 s", changes_90 .. " output writes")
   local last = relay_log[90][#relay_log[90]]
   check(last ~= nil and last[3] == false, "the flare relay ends off")
+
+  -- The anchor on relay 93: every side on, flying refused, then off.
+  mark = #relay_log[93]
+  type_line("anchor")
+  check(answers("anchored"), "'anchor' answers", term_text())
+  local _, n_on = changes(93, true, mark + 1)
+  check(n_on == 6, "the anchor relay is switched on on all six sides", n_on .. " sides")
+  check(answers("ANCHORED: TYPE 'anchor off' TO RELEASE"), "the terminal shows the ANCHORED alert", term_text())
+  type_line("hover")
+  check(answers("REJECTED: anchored: type 'anchor off' first"), "'hover' is refused while anchored", term_text())
+  mark = #relay_log[93]
+  type_line("anchor off")
+  check(answers("anchor released"), "'anchor off' answers", term_text())
+  local _, n_off = changes(93, false, mark + 1)
+  check(n_off == 6, "the anchor relay is switched off on all six sides", n_off .. " sides")
   dump("weapons commands")
 end
 

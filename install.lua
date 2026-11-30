@@ -11,6 +11,7 @@ local FILES = {
   "startup.lua",
   "ap/alloc.lua",
   "ap/altitude.lua",
+  "ap/anchor.lua",
   "ap/autopilot.lua",
   "ap/bank.lua",
   "ap/bombbay.lua",
