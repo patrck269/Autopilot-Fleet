@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.2 — Eureka anchor, shared MFD pages
+
+- Anchor on a redstone relay (`anchor = { relay = <name> }`, optional `on_signal = false`): `anchor` drops a flying mode to STBY and powers the relay on all six sides, the flying modes and `goto` are refused while it holds (alert `ANCHORED: TYPE 'anchor off' TO RELEASE`), and `anchor off` releases it, taking over in HOVER at the current height when the lift is turning. The relay's output is read back as the state, so a reboot while anchored stays in STBY. The setup wizard asks for the anchor relay; a missing one is a start-up warning.
+- The bow axis confirms on a hull with strong rear thrust. A window had to push a share of full thrust (`frame.vote_force`, 0.1 on `rsc6`): Original-Ship, at about 29 m/s² at full thrust, never asked for that in a cruise and never confirmed its bow (no `bow` in its calibration). A window now also counts at `frame.vote_accel` (0.4 m/s²) at the learned thrust strength; in the model the same hull confirms within 10 s of `cruise`.
+- MFDs: any number may show the same page. Picking a page that another MFD shows no longer moves it away from there (and sends this MFD's old page over); the menu marks a page shown elsewhere `(on <monitor>)` or `(on <n> MFDs)`.
+- Tests: new `tests/test_anchor.lua`; `tests/test_flight_rsc.lua` case 58; `tests/test_mfd.lua` checks that a page picked on one display never changes another; emulator `weapons` and `setup` cover the anchor, `both` a page on two displays.
+
 ## 4.1 — Held attitude and weapons
 
 Abilities for ships with four independent lift corners (and weapons for any ship with the relays), each switched on per ship in its profile.
