@@ -143,11 +143,12 @@ function M:impact(s, now, ap)
   if hit then
     if not self.impact_until then
       self.log("IMPACT: " .. hit)
-      self.entered = { mass_old = mass_from, mass_new = mass_from and s.mass or nil }
-    elseif mass_from then
-      self.entered = self.entered or {}
-      self.entered.mass_old = self.entered.mass_old or mass_from
-      self.entered.mass_new = s.mass
+      self.entered = true
+    end
+    -- A mass change scales the lift and thrust models once per change; the
+    -- recovery resets (entered) only once per impact.
+    if mass_from then
+      self.mass_change = { old = self.mass_change and self.mass_change.old or mass_from, new = s.mass }
     end
     self.impact_until = math.max(self.impact_until or now, now + c.impact_hold)
     self:reset()

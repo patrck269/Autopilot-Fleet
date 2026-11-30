@@ -649,7 +649,7 @@ end
 function M:damage_step(s, now)
   local dmg, c = self.damage, self.cfg.damage
   if dmg.entered then
-    local e = dmg.entered
+    -- Once per impact: the loops start afresh.
     dmg.entered = nil
     self.hdg:reset()
     self.spd:reset(s.v_fwd)
@@ -659,15 +659,20 @@ function M:damage_step(s, now)
     self.impact_settled = false
     self.spin_stop = true
     self.impact_active = true
-    if e.mass_old and e.mass_new and e.mass_new > 0 then
+  end
+  if dmg.mass_change then
+    -- Once per mass change, inside a hold or not.
+    local e = dmg.mass_change
+    dmg.mass_change = nil
+    if e.new > 0 then
       -- Lift and thrust per RPM^2 go with 1 / mass.
-      local r = e.mass_old / e.mass_new
+      local r = e.old / e.new
       self.alt.k = util.clamp(self.alt.k * r, self.alt.k_min, self.alt.k_max)
       self.alt.k_slow = self.alt.k
       local sc = self.cfg.speed
       self.spd.A = util.clamp(self.spd.A * r, sc.min_accel_full, sc.max_accel_full)
       self.spd.est.t[1] = self.spd.A
-      self:log("MASS " .. util.fmt(e.mass_old, 0) .. " -> " .. util.fmt(e.mass_new, 0))
+      self:log("MASS " .. util.fmt(e.old, 0) .. " -> " .. util.fmt(e.new, 0))
     end
   end
   if self.impact_active and not dmg.impact_until then
@@ -717,7 +722,10 @@ function M:damage_step(s, now)
   elseif not flying then
     self.sinking = nil
     self:log("DESCENT ENDED: ON THE GROUND")
-  elseif self.alt.saturated then
+  elseif self.alt.saturated or cause then
+    -- Still at the cap, or the lift is still out: the descent goes on (it
+    -- ended for a step off the cap with corners out, and the pushers got a
+    -- command).
     self.off_cap_since = nil
   else
     self.off_cap_since = self.off_cap_since or now
@@ -875,6 +883,8 @@ function M:step(s, now, dt, bank)
     self:damage_step(s, now)
   else
     self.sinking = nil
+    -- No entry actions run without re-allocation: nothing lingers for later.
+    self.damage.entered, self.damage.mass_change = nil, nil
   end
   damaged = realloc and (self.damage.impact_until ~= nil or self.sinking)
 

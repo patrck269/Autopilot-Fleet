@@ -565,8 +565,12 @@ M.BOMB = {
     local cc, rk = st.ccrp, st.rockets
     local cc_on = cc and cc.state ~= "OFF"
     if b then
+      -- A precision drop from the bay shown; a precision nuke is started
+      -- from the terminal ('ccrp nuke [bay]').
       buttons.L4 = { label = cc_on and "CCRP\nOFF" or "CCRP", lit = cc_on,
-        action = function(x) x.send(cc_on and "ccrp_off" or "ccrp", not cc_on and { nuke = false } or nil) end }
+        action = function(x)
+          x.send(cc_on and "ccrp_off" or "ccrp", not cc_on and { nuke = false, bay = bay and bay.name } or nil)
+        end }
     end
     if rk and (rk.state == "AIMING" or rk.state == "READY") then
       if not rk.armed then

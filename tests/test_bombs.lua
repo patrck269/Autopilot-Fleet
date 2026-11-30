@@ -277,6 +277,12 @@ do
       buttons.R1.action(x)
       A.eq(sent[2] and sent[2][1] .. " " .. tostring(sent[2][2]), "reload " .. name, "CONF RELOAD on bay " .. name)
       ctx.arm.reload = nil
+      -- CCRP too: the precision drop from the bay shown.
+      buttons.L4.action(x)
+      local v = sent[3] and sent[3][2]
+      A.eq(sent[3] and sent[3][1], "ccrp", "CCRP sends ccrp")
+      A.eq(type(v) == "table" and v.bay, name, "CCRP on bay " .. name)
+      A.eq(type(v) == "table" and v.nuke, false, "CCRP is not a nuke")
       A.eq(#st.list[shown].preview, 1, "bay " .. name .. " previews one bomb (salvo 1)")
       for _, key in ipairs(st.list[shown].preview) do
         A.eq(key:find(shown == 1 and "relay_a" or "relay_b", 1, true) ~= nil, true, "bay " .. name .. " preview " .. key)

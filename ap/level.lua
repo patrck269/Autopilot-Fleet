@@ -132,16 +132,21 @@ function M:mix(L, s, dt, active, gone, att, learning)
   }
   -- Force goes with RPM^2: spread apart, the corners make more than the
   -- collective L^2 (by 1 + P^2 + R^2). For a held tilt (a large spread) the
-  -- total is held at L^2, which the force allocation counts on; levelling's
-  -- small spread is left as it always was.
+  -- total is held at L^2, over the corners that work, which the force
+  -- allocation counts on; levelling's small spread is left as it always was.
+  -- A dead or gone corner (two adjacent or three out) is commanded 0.
   local norm = 1
   if math.abs(tp) > 2 or math.abs(tr) > 2 then
     local sum = 0
-    for id, v in pairs(f) do sum = sum + (sc[id] * math.max(v, 0)) ^ 2 end
+    for id, v in pairs(f) do
+      if not (gone and gone[id]) then sum = sum + (sc[id] * math.max(v, 0)) ^ 2 end
+    end
     if sum > 0 then norm = math.sqrt(4 / sum) end
   end
   local out = {}
-  for id, v in pairs(f) do out[id] = util.clamp(L * sc[id] * v * norm, 0, self.cap) end
+  for id, v in pairs(f) do
+    out[id] = (gone and gone[id]) and 0 or util.clamp(L * sc[id] * v * norm, 0, self.cap)
+  end
   return out
 end
 

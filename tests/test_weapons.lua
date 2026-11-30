@@ -380,5 +380,19 @@ do
   check(ok == false and text == "no flare relays on this ship", "a ship without flares says so", tostring(text))
 end
 
+print("W5. Refusals")
+do
+  local sim = armed({ cfg = function(cfg) cfg.features.attitude = true end }, 250)
+  sim.run(5)
+  local ok, text = sim.ap:command({ c = "pitch", v = 70 }, sim.s)
+  check(ok == false and text == "pitch must be within -60..60", "pitch 70 refused", tostring(text))
+  ok, text = sim.weapon("rocket_trim", 3)
+  check(ok == false and text == "rocket trim must be 0.5..2", "rocket trim 3 refused", tostring(text))
+  local off = armed({}, 250)
+  off.run(5)
+  ok, text = off.ap:command({ c = "pitch", v = 10 }, off.s)
+  check(ok == false and text == "attitude hold is off for this ship", "pitch 10 refused with attitude off", tostring(text))
+end
+
 print(failures == 0 and "ALL WEAPONS CHECKS PASSED" or (failures .. " WEAPONS CHECK(S) FAILED"))
 os.exit(failures == 0 and 0 or 1)

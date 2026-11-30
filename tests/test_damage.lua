@@ -125,7 +125,7 @@ for _, ship in ipairs({ "bomber", "rsc" }) do
     return right, left, found and (found - turn_end) or nil, worst, sim
   end
   local r0, l0 = turns(false)
-  local r1, l1, found_after, worst = turns(true)
+  local r1, l1, found_after, worst, sim1 = turns(true)
   check(found_after ~= nil and found_after <= 20, ship .. ": dead corner reported by 20 s after the first turn ends",
     tostring(found_after))
   check(r1 ~= nil and r0 ~= nil and r1 <= 3 * r0, ship .. ": right turn within 3x the healthy time",
@@ -133,6 +133,7 @@ for _, ship in ipairs({ "bomber", "rsc" }) do
   check(l1 ~= nil and l0 ~= nil and l1 <= 1.5 * l0, ship .. ": left turn within 1.5x the healthy time",
     string.format("%s s vs %s s", tostring(l1), tostring(l0)))
   check(worst <= HDG_HOVER, ship .. ": heading then held", string.format("%.2f deg", worst))
+  check(has_alert(sim1, "RCS ON THREE CORNERS"), ship .. ": alert RCS ON THREE CORNERS")
 end
 
 print("D4. One pusher out: thrust limited, heading held, the new speed reached")
@@ -204,6 +205,15 @@ do
     return has_alert(sm, "NOT ENOUGH LIFT: DESCENDING") and sm.w.cmd.thrust_port == 0 and sm.w.cmd.thrust_stbd == 0
   end)
   check(alerted ~= nil, "bomber with two bow corners dead: same alert, pushers 0", tostring(alerted))
+  local pushers_ok = true
+  b.run(5, function(sm)
+    if has_alert(sm, "NOT ENOUGH LIFT: DESCENDING") and (sm.w.cmd.thrust_port ~= 0 or sm.w.cmd.thrust_stbd ~= 0) then
+      pushers_ok = false
+    end
+  end)
+  check(b.w.cmd.lift_bow_port == 0 and b.w.cmd.lift_bow_stbd == 0, "the two dead corners commanded 0",
+    string.format("%s %s", tostring(b.w.cmd.lift_bow_port), tostring(b.w.cmd.lift_bow_stbd)))
+  check(pushers_ok, "pushers 0 while the alert shows")
 end
 
 print("D6. Impact: recover, hold, keep what was learned")
@@ -240,7 +250,23 @@ print("D7. Mass change: the hover follows")
 do
   local sim = hover({ cfg = realloc }, 200)
   sim.run(30)
+  local k0 = sim.ap.alt.k
   sim.w.mass = 0.8
+  sim.run(0.1)
+  check(math.abs(sim.ap.alt.k / k0 - 1.25) < 0.01, "lift constant scaled by mass_old / mass_new",
+    string.format("%.4f", sim.ap.alt.k / k0))
+  -- A second change inside the same recovery hold.
+  local reset, resets = sim.ap.station.reset, 0
+  sim.ap.station.reset = function(...)
+    resets = resets + 1
+    return reset(...)
+  end
+  sim.w.mass = 0.7
+  sim.run(0.2)
+  check(resets == 0, "a second mass change does not reset again", tostring(resets))
+  check(math.abs(sim.ap.alt.k / k0 - 1 / 0.7) < 0.01, "and scales by 0.8 / 0.7 on top",
+    string.format("%.4f", sim.ap.alt.k / k0))
+  sim.ap.station.reset = reset
   local worst, late = 0, 0
   local t0 = sim.w.t
   sim.run(40, function(sm, s)

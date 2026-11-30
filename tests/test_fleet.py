@@ -47,11 +47,14 @@ class FakeRcon:
 
 class Computer(threading.Thread):
     """Plays a running flight loop on a computer folder: consumes the host
-    inbox, appends replies to the log and writes a status snapshot."""
+    inbox, appends replies to the log and writes a status snapshot. status
+    may be changed while it runs; with crash set it also writes
+    ap_crash.log when it answers."""
 
     def __init__(self, folder, prefix, status):
         super().__init__(daemon=True)
         self.folder, self.prefix, self.status = pathlib.Path(folder), prefix, status
+        self.crash = False
         self.stop = threading.Event()
 
     def run(self):
@@ -64,7 +67,28 @@ class Computer(threading.Thread):
                     for line in lines:
                         f.write(f"12.0 {line} -> OK no waypoints\n")
                 (self.folder / f"{self.prefix}host.status").write_text(self.status, encoding="utf-8")
+                if self.crash:
+                    (self.folder / "ap_crash.log").write_text("startup.lua:1: boom\n", encoding="utf-8")
             time.sleep(0.05)
+
+
+class StepClock:
+    """Virtual time for fleet.Env: sleep(s) moves it on by s (and sleeps a
+    little for real, so the Computer threads answer), then calls on_sleep(s)
+    when set."""
+
+    def __init__(self):
+        self.t = 0.0
+        self.on_sleep = None
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+        time.sleep(min(s, 0.05))
+        if self.on_sleep:
+            self.on_sleep(s)
 
 
 FLYING = """{
@@ -82,6 +106,8 @@ FLYING = """{
   msg = "hold \\"A\\"\\
 next",
 }"""
+
+HOVER_SAFE = FLYING.replace('mode = "CRUISE"', 'mode = "HOVER"').replace("gs = 20.04", "gs = 0")
 
 
 def git(repo, *args):
@@ -332,6 +358,61 @@ class TestInstall(Fixture):
         self.assertFalse((self.world / "computercraft" / "fleet-archive").exists())
         self.assertEqual(rcon.sent, ["computercraft dump #7"])
         self.assertIn("wp list -> OK", (self.comp / "ap3_host.log").read_text())
+
+    def deploy_running(self, ap3_status, ap_computer=True, crash=False, wait_min=None, on_sleep=None):
+        """Deploy T to computer 7, on and running an ap3/ install that
+        answers with ap3_status; with ap_computer the new install answers
+        after boot too. Returns rc, rcon."""
+        rcon = FakeRcon({7: True})
+        clock = StepClock()
+        old = Computer(self.comp, "ap3_", ap3_status)
+        pcs = [old]
+        if ap_computer:
+            new = Computer(self.comp, "ap_", HOVER_SAFE)
+            new.crash = crash
+            pcs.append(new)
+        if on_sleep:
+            clock.on_sleep = lambda s: on_sleep(old, s)
+        for pc in pcs:
+            pc.start()
+        try:
+            env = fleet.Env(self.repo, self.world, rcon, clock=clock, out=self.lines.append)
+            rc = fleet.cmd_deploy(env, ["T"], wait_min=wait_min)
+        finally:
+            for pc in pcs:
+                pc.stop.set()
+            for pc in pcs:
+                pc.join(2)
+        return rc, rcon
+
+    def test_deploy_running_computer(self):
+        rc, rcon = self.deploy_running(HOVER_SAFE)
+        self.assertEqual(rc, 0, self.lines)
+        self.assertIn("computercraft shutdown #7", rcon.sent)
+        self.assertIn("computercraft turn-on #7", rcon.sent)
+        self.assertTrue(any(line.startswith("T #7: running") for line in self.lines), self.lines)
+
+    def test_deploy_crash_after_boot(self):
+        rc, _ = self.deploy_running(HOVER_SAFE, crash=True)
+        self.assertEqual(rc, 1, self.lines)
+        self.assertIn("T: #7: /ap_crash.log appeared or changed after boot", self.lines)
+
+    def test_deploy_no_reply_after_boot(self):
+        rc, _ = self.deploy_running(HOVER_SAFE, ap_computer=False)
+        self.assertEqual(rc, 1, self.lines)
+        self.assertTrue(any(line.startswith("T: #7 after boot:") for line in self.lines), self.lines)
+
+    def test_deploy_wait(self):
+        def land(pc, s):
+            if s >= fleet.RECHECK:
+                pc.status = HOVER_SAFE
+
+        rc, _ = self.deploy_running(FLYING, wait_min=1, on_sleep=land)
+        self.assertEqual(rc, 0, self.lines)
+        flying = "T is flying (CRUISE, gs 20.0): not deployed"
+        self.assertEqual(self.lines.count(flying), 1, self.lines)
+        done = [i for i, line in enumerate(self.lines) if line.startswith("T: deployed")]
+        self.assertTrue(done and self.lines.index(flying) < done[0], self.lines)
 
 
 class TestAdopt(Fixture):
