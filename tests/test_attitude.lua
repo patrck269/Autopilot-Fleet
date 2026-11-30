@@ -42,6 +42,24 @@ local function flat(sim, p)
   return math.sqrt((sim.s.x - p.x) ^ 2 + (sim.s.z - p.z) ^ 2)
 end
 
+local MISS = "ATTITUDE NOT REACHED: LIFT DIFFERENTIAL AT LIMIT"
+local SAT = "ATTITUDE: THRUST CANNOT HOLD POSITION"
+
+-- The alerts shown now: has_alert(sim, text) for one, att_alert(sim) for
+-- any held-attitude alert.
+local function has_alert(sim, text)
+  for _, a in ipairs(sim.ap:alerts(sim.s, sim.w.t)) do
+    if a == text then return true end
+  end
+  return false
+end
+local function att_alert(sim)
+  for _, a in ipairs(sim.ap:alerts(sim.s, sim.w.t)) do
+    if a:sub(1, 8) == "ATTITUDE" then return true end
+  end
+  return false
+end
+
 print("A1. Lift scales learn an off-centre load and come back from the save")
 do
   local sim = hover({ pitch_load = 1.5, roll_load = -1.5, tilt_physics = false }, 150)
@@ -107,12 +125,13 @@ do
   pt = pt or { x = sim.s.x, z = sim.s.z }
   local ok = sim.ap:command({ c = "pitch", v = -50 }, sim.s)
   check(ok, "pitch -50 accepted")
-  local reached, worst, worst_y = nil, 0, 0
+  local reached, worst, worst_y, alarm = nil, 0, 0, false
   local t0 = sim.w.t
   sim.run(60, function(sm, s)
     if not reached and math.abs(s.pitch + 50) <= 2 then reached = sm.w.t - t0 end
     worst = math.max(worst, flat(sm, pt))
     worst_y = math.max(worst_y, math.abs(s.y - 200))
+    alarm = alarm or att_alert(sm)
   end)
   -- (Plan: within 30 s. The attitude target waits for the pushers, whose
   -- writes are paced, so the lift never leans further than they can answer:
@@ -121,6 +140,7 @@ do
   sim.run(20, function(sm, s)
     worst = math.max(worst, flat(sm, pt))
     worst_y = math.max(worst_y, math.abs(s.y - 200))
+    alarm = alarm or att_alert(sm)
   end)
   check(math.abs(sim.s.pitch + 50) <= 2, "held there", string.format("%.2f", sim.s.pitch))
   check(worst <= 2, "the hull stays within 2 blocks of its point", string.format("%.2f", worst))
@@ -132,10 +152,12 @@ do
   sim.run(60, function(sm, s)
     if not back and math.abs(s.pitch) <= 1 then back = sm.w.t - t0 end
     worst_back = math.max(worst_back, flat(sm, pt))
+    alarm = alarm or att_alert(sm)
   end)
   -- (Plan: within 30 s; the same pacing as the tilt.)
   check(back ~= nil, "level brings it back within 1 deg within 60 s", tostring(back))
   check(worst_back <= 3, "and the hull stays within 3 blocks of its point meanwhile", string.format("%.2f", worst_back))
+  check(not alarm, "no attitude alert while tilting")
 end
 
 print("A4. Held roll 20 while station keeping")
@@ -144,19 +166,21 @@ do
   sim.run(30)
   local pt = sim.ap.hover_pt or { x = sim.s.x, z = sim.s.z }
   check(sim.ap:command({ c = "roll", v = 20 }, sim.s), "roll 20 accepted")
-  local reached, worst, worst_y = nil, 0, 0
+  local reached, worst, worst_y, alarm = nil, 0, 0, false
   local t0 = sim.w.t
   sim.run(45, function(sm, s)
     if not reached and math.abs(s.roll - 20) <= 2 then reached = sm.w.t - t0 end
     worst = math.max(worst, flat(sm, pt))
     worst_y = math.max(worst_y, math.abs(s.y - 200))
+    alarm = alarm or att_alert(sm)
   end)
   check(reached ~= nil and reached <= 30, "20 +- 2 deg within 30 s", tostring(reached))
-  sim.run(20)
+  sim.run(20, function(sm) alarm = alarm or att_alert(sm) end)
   check(math.abs(sim.s.roll - 20) <= 2, "held there", string.format("%.2f", sim.s.roll))
   check(worst <= 2, "the hull stays within 2 blocks of its point", string.format("%.2f", worst))
   check(flat(sim, pt) <= 1, "within 1 block 20 s later", string.format("%.2f", flat(sim, pt)))
   check(worst_y <= 2, "altitude within 2 blocks", string.format("%.2f", worst_y))
+  check(not alarm, "no attitude alert while tilting")
 end
 
 print("A5. Small tilts from the thrust: a NAV stop does not overshoot")
@@ -179,6 +203,62 @@ do
   check(sim.ap.nav.phase == "ARRIVED", "ARRIVED", tostring(sim.ap.nav.phase))
 end
 
+print("A6. Attitude not reached: the lift differential at its limit")
+do
+  -- A hull too stiff for the pitch it is given: with level_gain = 20 (half
+  -- the model's) the lift differential holds about -50 with the bow corners
+  -- at 0. The levelling integral (ki_att 0.004 per deg s, the error held
+  -- about 2 deg by the target's lead) takes about 175 s to wind them there,
+  -- so the alert comes after about 185 s. (Plan: level_gain 4 at -30. At
+  -- 18 or less the P term alone does not move the hull past the target's
+  -- 2 deg lead, the integral never starts and the hull stays level with no
+  -- corner at a limit: no alert.)
+  local sim = hover({ cfg = features({ attitude = true }), level_gain = 20 }, 200)
+  sim.run(30)
+  sim.cmd("pitch", -60)
+  local t0, at = sim.w.t, nil
+  sim.run(300, function(sm)
+    if not at and has_alert(sm, MISS) then at = sm.w.t - t0 end
+  end)
+  print(string.format("  alert at %s s (pitch %.2f)", tostring(at), sim.s.pitch))
+  check(at ~= nil, "'" .. MISS .. "' raised")
+  sim.cmd("level")
+  sim.run(90)
+  check(not has_alert(sim, MISS), "alert gone after level")
+end
+
+print("A7. Attitude: the thrust cannot hold the position")
+do
+  -- At -50 deg the hull frame needs about g sin 50 = 7.5 m/s^2 backward
+  -- from pushers good for 4. (The speed learner takes a saved A only with
+  -- its Dn and the thrust cap it was learned at.)
+  local sim = hover({ cfg = features({ attitude = true }), thrust_full = 4,
+    saved = { k = K900, bow = BOW_X, A = 4, Dn = 0.01, thrust_cap = 10000 } }, 200)
+  sim.run(30)
+  sim.cmd("pitch", -50)
+  local seen = false
+  sim.run(120, function(sm) seen = seen or has_alert(sm, SAT) end)
+  check(seen, "'" .. SAT .. "' raised", string.format("pitch %.2f", sim.s.pitch))
+end
+
+print("A8. STBY ends a held tilt")
+do
+  local sim = hover({ cfg = features({ attitude = true }) }, 200)
+  sim.run(30)
+  sim.cmd("pitch", -20)
+  sim.run(40)
+  sim.cmd("mode", "STBY")
+  sim.run(1)
+  check(sim.ap.tgt.pitch == 0, "the pitch target is 0 in STBY", tostring(sim.ap.tgt.pitch))
+  sim.cmd("mode", "HOVER")
+  local p0 = sim.s.pitch
+  local low = p0
+  sim.run(60, function(_, s) low = math.min(low, s.pitch) end)
+  print(string.format("  pitch at re-engage %.2f", p0))
+  check(low >= p0 - 1, "does not tilt further", string.format("lowest %.2f", low))
+  check(math.abs(sim.s.pitch) <= 1, "level within 1 deg 60 s later", string.format("%.2f", sim.s.pitch))
+end
+
 print("B1. Banked turns: the tilted lift carries the turn")
 do
   local function turn(bank)
@@ -198,6 +278,8 @@ do
   end
   local side0 = turn(false)
   local side, roll, alt, err = turn(true)
+  -- (Plan: the hull without banking also above 10 m/s of sideslip; the
+  -- model gives 7.7, so only less sideslip with banking is required.)
   check(side <= 4, "largest sideslip within 4 m/s", string.format("%.2f (without bank %.2f)", side, side0))
   check(side0 > side, "less than the same hull without banking", string.format("%.2f vs %.2f", side, side0))
   check(roll <= 28, "roll within 28 deg", string.format("%.2f", roll))

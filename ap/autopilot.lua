@@ -125,19 +125,42 @@ function M:engage(mode, s)
   self.station:reset()
   -- Learning pauses in KILL and DEBUG; start fresh windows either side.
   self.alt.win, self.spd.win, self.hdg.win, self.motion.win = nil, nil, nil, nil
+  -- The attitude alerts' timers start afresh in the new mode.
+  self.att_miss_since, self.alloc_sat_since = nil, nil
   if M.FLYING[mode] then
     if self.tgt.alt == nil then self.tgt.alt = util.round(s.y) end
     if self.tgt.brg == nil then self.tgt.brg = util.round(s.hdg) % 360 end
     if not M.FLYING[prev] then
       self.hdg:reset()
       self.spd:reset(s.v_fwd)
-      if self.level then self.level:reset() end
+      local ip, ir
+      if self.level then
+        ip, ir = self.level.ip, self.level.ir
+        self.level:reset()
+      end
+      -- The attitude target slews from where the hull is toward the one
+      -- commanded: from 0 the levelling would pull a still-tilted hull level
+      -- at once and lose the position. A hull still tilted keeps the
+      -- integral that held it there: zeroed, the lift differential holding
+      -- the tilt collapses and the hull swings past where it was.
+      if self:alloc_on() and s then
+        local m = self.cfg.attitude.max_tilt
+        self.att.pitch = util.clamp(s.pitch, -m, m)
+        self.att.roll = util.clamp(s.roll, -m, m)
+        if math.abs(self.att.pitch) > 2 or math.abs(self.att.roll) > 2 then
+          self.level.ip, self.level.ir = ip, ir
+        end
+      end
     end
     if mode == "CRUISE" then
       self.spd:set_target(self.tgt.spd, s.v_fwd)
     else
       self.spd:set_target(0, s.v_fwd)
     end
+  else
+    -- STBY, KILL and DEBUG end a held tilt (a manual pitch or roll, or a
+    -- rocket attack cut short by the mode change).
+    self.tgt.pitch, self.tgt.roll = 0, 0
   end
   self:log("MODE " .. mode)
 end
@@ -568,7 +591,10 @@ function M:attitude_watch(s, now, out)
     self.att_miss_since = nil
     return
   end
-  local err = math.max(math.abs(s.pitch - self.att.pitch), math.abs(s.roll - self.att.roll))
+  -- Against the commanded target: the slewed one stays within a few
+  -- degrees of the hull (its lead limit), so it can never be 5 off.
+  local tp, tr = self.tgt.pitch, self.tgt.roll + (self.auto_roll or 0)
+  local err = math.max(math.abs(s.pitch - tp), math.abs(s.roll - tr))
   local limit = false
   for _, id in ipairs(self.lay.groups.lift) do
     local v = out[id]
@@ -1124,6 +1150,12 @@ function M:alerts(s, now)
     list[#list + 1] = #self.lay.groups.thrust == 2 and "PUSHERS AT CAP" or "REAR THRUST AT CAP"
   end
   if s and s.gs > self.cfg.speed.max + 1 then list[#list + 1] = "OVERSPEED" end
+  if flying and self.att_miss_since and now - self.att_miss_since >= 10 then
+    list[#list + 1] = "ATTITUDE NOT REACHED: LIFT DIFFERENTIAL AT LIMIT"
+  end
+  if flying and self:alloc_on() and self.alloc_sat_since and now - self.alloc_sat_since >= 3 then
+    list[#list + 1] = "ATTITUDE: THRUST CANNOT HOLD POSITION"
+  end
   self.damage:alerts(list, now)
   if self.cfg.damage.reallocate and self.gone then
     if self:lift_gone() == 1 then list[#list + 1] = "LIFT ON THREE CORNERS" end
