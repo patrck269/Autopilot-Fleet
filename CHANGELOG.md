@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.3 — Armor Peeler pods and battle cannon batteries
+
+- Pods have a `kind`: `fire_spear` (the default, as before), `armor_peeler` (a Warium rocket pod with Armor Peeler rockets) or `battle_cannon` (a battle cannon breech with one barrel, firing AP). Each kind has its own flight law, read from Warium 1.3.5's code (`rockets.kinds`): the peelers fly like the Fire Spear but detonate after 60 ticks instead of 70; the cannon's shell leaves at 8.2 blocks/tick with no boost and reloads in 20 ticks. Pods group by yaw, pitch and kind; `rockets [spear|peeler|cannon] X Z Y [radius] [count]` picks a kind or the group needing the least tilt among all, each pod refires at its kind's rate, and `rocket trim <f> [kind]` trims one kind or all. BOMB shows `RKT`, `PLR` or `GUN`. The setup wizard asks each pod's kind.
+- Tests: `tests/test_weapons.lua` W6 (the kinds, a battle cannon battery attack); emulator `setup` writes an Armor Peeler pod.
+
 ## 4.2 — Eureka anchor, shared MFD pages
 
 - Anchor on a redstone relay (`anchor = { relay = <name> }`, optional `on_signal = false`): `anchor` drops a flying mode to STBY and powers the relay on all six sides, the flying modes and `goto` are refused while it holds (alert `ANCHORED: TYPE 'anchor off' TO RELEASE`), and `anchor off` releases it, taking over in HOVER at the current height when the lift is turning. The relay's output is read back as the state, so a reboot while anchored stays in STBY. The setup wizard asks for the anchor relay; a missing one is a start-up warning.

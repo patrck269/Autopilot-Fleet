@@ -1,5 +1,6 @@
 -- Typed commands for the terminal.
 local nav = require("ap.nav")
+local KIND_WORDS = require("ap.rockets").KIND_WORDS
 local M = {}
 
 M.HELP = {
@@ -37,9 +38,10 @@ M.HELP = {
   "target X Z [Y] | target clear  weapons target",
   "ccrp [nuke] [bay]  hold the slot over target",
   "ccrp arm|confirm|off  auto release / stop",
-  "rockets X Z Y [radius] [count]  aim (HOVER)",
+  "rockets [kind] X Z Y [radius] [count]  aim (HOVER)",
+  "  kind: spear | peeler | cannon (default any)",
   "rockets arm|off  fire the rounds / stop",
-  "rocket trim <f>  rocket range factor 0.5..2",
+  "rocket trim <f> [kind]  range factor 0.5..2",
   "anchor [on|off]  Eureka anchor: hold / release",
 }
 
@@ -198,19 +200,25 @@ function M.parse(line)
     local sub = words[2]
     if sub == "trim" then
       local f = tonumber(words[3])
-      if f == nil or words[4] ~= nil then return nil, "rocket trim <factor>" end
-      return { c = "rocket_trim", v = f }
+      local kind = words[4] and KIND_WORDS[words[4]]
+      if f == nil or (words[4] ~= nil and kind == nil) or words[5] ~= nil then
+        return nil, "rocket trim <factor> [spear|peeler|cannon]"
+      end
+      return { c = "rocket_trim", v = { f = f, kind = kind } }
     end
     if (sub == "arm" or sub == "off") and words[3] == nil then return { c = "rockets_" .. sub } end
-    local n, bad = {}, #words < 4 or #words > 6
-    for k = 2, #words do
-      n[k - 1] = tonumber(words[k])
-      if n[k - 1] == nil then bad = true end
+    local first, kind = 2, KIND_WORDS[sub or ""]
+    if kind then first = 3 end
+    local n, count = {}, #words - first + 1
+    local bad = count < 3 or count > 5
+    for k = first, #words do
+      n[k - first + 1] = tonumber(words[k])
+      if n[k - first + 1] == nil then bad = true end
     end
     if bad then
-      return nil, "rockets X Z Y [radius] [count] | rockets arm | rockets off | rocket trim <f>"
+      return nil, "rockets [spear|peeler|cannon] X Z Y [radius] [count] | rockets arm | rockets off | rocket trim <f> [kind]"
     end
-    return { c = "rockets", v = { x = n[1], z = n[2], y = n[3], radius = n[4], count = n[5] } }
+    return { c = "rockets", v = { x = n[1], z = n[2], y = n[3], radius = n[4], count = n[5], kind = kind } }
   end
   if head == "salvo" then
     if words[2] == nil then return nil, "salvo 1|3|5|10|all" end

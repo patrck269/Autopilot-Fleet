@@ -239,15 +239,33 @@ return {
   -- of at most max_speed m/s and level within 2 deg, for settle s.
   ccrp = { tolerance = 0.3, max_speed = 0.2, settle = 0.5 },
 
-  -- Rocket pods (ap/rockets.lua). Flight law of Warium's Fire Spear rocket
-  -- (blocks, per tick): launched at speed, velocity x drag then y - gravity
-  -- then velocity x boost each tick, detonating after life ticks. A pod
-  -- refires after cooldown s (5 ticks plus a margin); its relay is on for
-  -- pulse s. An attack spreads count rounds over radius blocks; a round
-  -- goes once heading and tilt are within aim_tol deg. range_trim scales
-  -- the range the solution aims for ('rocket trim').
-  rockets = { speed = 6, boost = 1.01, drag = 0.99, gravity = 0.05, life = 70, cooldown = 0.3, pulse = 0.1,
-    radius = 8, count = 12, aim_tol = 0.5, range_trim = 1 },
+  -- Rocket pods and gun batteries (ap/rockets.lua), per pod kind. Flight
+  -- law (blocks, per tick, read from Warium 1.3.5's code): the round
+  -- appears spawn blocks ahead of the pod at speed, then each tick moves,
+  -- velocity x drag, y - gravity, velocity x boost; the rockets detonate
+  -- after life ticks (a shell is followed that long). A pod refires after
+  -- cooldown s (its own cooldown plus a margin); its relay is on for pulse
+  -- s. range_trim scales the range a solution aims for ('rocket trim').
+  --   fire_spear:    Fire Spear missile hardpoint (cooldown 5 ticks)
+  --   armor_peeler:  rocket pod with Armor Peeler rockets (5 ticks; they
+  --                  detonate after 60 ticks instead of 70)
+  --   battle_cannon: battle cannon breech with one barrel, firing AP: an
+  --                  arrow-like shell at (3.3 + barrels / 1.25) x 2 blocks
+  --                  per tick (x 2 with Ritchie's Projectile Library, which
+  --                  Create Big Cannons brings), no boost, 20 ticks to
+  --                  reload; it spawns barrels + 1.5 blocks ahead
+  -- Warium also scatters each shot: about +-1 deg for the rockets (spread
+  -- 2), +-2 deg for the cannon (spread 4); the solution aims the centre.
+  -- An attack spreads count rounds over radius blocks; a round goes once
+  -- heading and tilt are within aim_tol deg.
+  rockets = {
+    pulse = 0.1, radius = 8, count = 12, aim_tol = 0.5,
+    kinds = {
+      fire_spear = { speed = 6, drag = 0.99, gravity = 0.05, boost = 1.01, life = 70, spawn = 2, cooldown = 0.3, range_trim = 1 },
+      armor_peeler = { speed = 6, drag = 0.99, gravity = 0.05, boost = 1.01, life = 60, spawn = 2, cooldown = 0.3, range_trim = 1 },
+      battle_cannon = { speed = 8.2, drag = 0.99, gravity = 0.05, boost = 1, life = 200, spawn = 2.5, cooldown = 1.1, range_trim = 1 },
+    },
+  },
 
   -- Ship abilities switched on per ship in the profile (features = { ... }).
   -- Both need four independent lift corners.

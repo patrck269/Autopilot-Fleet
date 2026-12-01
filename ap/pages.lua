@@ -606,7 +606,8 @@ M.BOMB = {
     local extra = {}
     local rk = st.rockets
     if rk then
-      local text = "RKT " .. tostring(rk.state)
+      local tag = rk.kind == "battle_cannon" and "GUN " or (rk.kind == "armor_peeler" and "PLR " or "RKT ")
+      local text = tag .. tostring(rk.state)
       if rk.state ~= "OFF" then
         text = text .. (rk.armed and " ARMED " or " ") .. tostring(rk.fired or 0) .. "/" .. tostring(rk.count or 0)
           .. "  EL " .. fmt(rk.elevation, 1) .. "  R " .. fmt(rk.range, 0)

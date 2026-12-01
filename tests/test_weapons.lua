@@ -301,11 +301,11 @@ do
   local min_gap = math.huge
   for i = 3, #pulses do min_gap = math.min(min_gap, pulses[i].t - pulses[i - 2].t) end
   check(min_gap >= 0.3 - 1e-9, "each pod's pulses at least 0.3 s apart", string.format("%.2f", min_gap))
-  local rc = sim.cfg.rockets
+  local rc = sim.cfg.rockets.kinds.fire_spear
   local lands, worst_land, spots = {}, 0, 0
   for _, pl in ipairs(pulses) do
     local d = pl.fwd
-    local start = { x = pl.p.x + 2 * d.x, y = pl.p.y + 2 * d.y, z = pl.p.z + 2 * d.z }
+    local start = { x = pl.p.x + rc.spawn * d.x, y = pl.p.y + rc.spawn * d.y, z = pl.p.z + rc.spawn * d.z }
     local land = fall_to(start, { x = rc.speed * d.x, y = rc.speed * d.y, z = rc.speed * d.z }, 64, rc.drag, rc.gravity, rc.boost)
     local m = land and math.sqrt((land.x - 250.5) ^ 2 + (land.z - 0.5) ^ 2) or math.huge
     worst_land = math.max(worst_land, m)
@@ -392,6 +392,96 @@ do
   off.run(5)
   ok, text = off.ap:command({ c = "pitch", v = 10 }, off.s)
   check(ok == false and text == "attitude hold is off for this ship", "pitch 10 refused with attitude off", tostring(text))
+end
+
+print("W6. Weapon kinds: Armor Peeler pods and a battle cannon battery")
+do
+  local cmdline = require("ap.cmdline")
+  local rockets = require("ap.rockets")
+  local cmd = cmdline.parse("rockets cannon 400 0 64 0 4")
+  check(type(cmd) == "table" and cmd.v.kind == "battle_cannon" and cmd.v.x == 400 and cmd.v.count == 4,
+    "'rockets cannon 400 0 64 0 4' parses with kind battle_cannon")
+  cmd = cmdline.parse("rockets 250 0 64")
+  check(type(cmd) == "table" and cmd.v.kind == nil and cmd.v.y == 64, "'rockets 250 0 64' parses without a kind")
+  cmd = cmdline.parse("rocket trim 1.1 peeler")
+  check(type(cmd) == "table" and cmd.v.f == 1.1 and cmd.v.kind == "armor_peeler", "'rocket trim 1.1 peeler' parses")
+  local _, err = cmdline.parse("rockets mortar 1 2 3")
+  check(err ~= nil and err:find("^rockets %[spear|peeler|cannon%]") ~= nil, "an unknown kind word is refused", tostring(err))
+
+  -- Reach from 236 blocks above the target: the peelers burn out sooner
+  -- than the Fire Spears; the cannon's shell flies on.
+  local kinds = dofile("tests/cfg.lua")("bomber").rockets.kinds
+  local _, r_spear = rockets.solve(kinds.fire_spear, 5000, -236)
+  local _, r_peeler = rockets.solve(kinds.armor_peeler, 5000, -236)
+  local _, r_cannon = rockets.solve(kinds.battle_cannon, 5000, -236)
+  print(string.format("        reach from 236 up: spear %.0f, peeler %.0f, cannon %.0f", r_spear, r_peeler, r_cannon))
+  check(r_peeler < r_spear and r_cannon > r_spear, "peeler reach under the spear's, cannon's over it",
+    string.format("%.0f %.0f %.0f", r_peeler, r_spear, r_cannon))
+
+  local sim = armed({ cfg = function(cfg)
+    cfg.features.attitude = true
+    cfg.pods[#cfg.pods + 1] = { name = "C1", relay = R(94), yaw = 0, pitch = 0, kind = "battle_cannon" }
+    cfg.pods[#cfg.pods + 1] = { name = "C2", relay = R(95), yaw = 0, pitch = 0, kind = "battle_cannon" }
+    cfg.pods[#cfg.pods + 1] = { name = "P", relay = R(96), yaw = 0, pitch = 0, kind = "armor_peeler" }
+  end }, 300)
+  sim.run(30)
+  local ok, text = sim.weapon("rockets", { x = 150, z = 0, y = 64, kind = "armor_peeler" })
+  check(ok and text:find("^P: range 150") ~= nil, "'rockets peeler' aims the peeler pod alone", tostring(text))
+  sim.weapon("rockets_off")
+  ok, text = sim.weapon("rocket_trim", { f = 1.2, kind = "battle_cannon" })
+  check(ok and sim.arms.rockets.trims.battle_cannon == 1.2 and sim.arms.rockets.trims.fire_spear == 1,
+    "'rocket trim 1.2 cannon' trims the cannon alone", tostring(text))
+  sim.weapon("rocket_trim", { f = 1, kind = "battle_cannon" })
+  sim.run(30)
+  ok, text = sim.weapon("rockets", { x = 400, z = 0, y = 64, radius = 0, count = 4, kind = "battle_cannon" })
+  check(ok and text:find("^C1%+C2: range 400") ~= nil, "'rockets cannon' aims the battery C1+C2", tostring(text))
+  print("        " .. tostring(text))
+  local ready
+  sim.run(150, function(sm) if not ready and sm.arms.rockets.state == "READY" then ready = sm.w.t end end)
+  check(ready ~= nil, "the cannon solution is READY", tostring(ready))
+  check(sim.arms:status(sim.w.t, sim.s).rockets.kind == "battle_cannon", "status names the kind")
+  ok = sim.weapon("rockets_arm")
+  local pulses, mark = {}, #sim.log
+  for _ = 1, 60 do
+    sim.run(0.5, function(sm, s)
+      for i = mark + 1, #sm.log do
+        local e = sm.log[i]
+        if e.value == true and e.side == "top" then
+          pulses[#pulses + 1] = { name = e.name, t = e.t, p = { x = s.x, y = s.y, z = s.z },
+            fwd = { x = s.fwd.x, y = s.fwd.y, z = s.fwd.z } }
+        end
+      end
+      mark = #sm.log
+    end)
+    if sim.arms.rockets.state == "DONE" then break end
+  end
+  local only_cannons = #pulses == 4
+  for i, pl in ipairs(pulses) do
+    if pl.name ~= (i % 2 == 1 and R(94) or R(95)) then only_cannons = false end
+  end
+  check(only_cannons, "four rounds, the two cannons in turn, no rocket relay", tostring(#pulses))
+  local gap = math.huge
+  for i = 3, #pulses do gap = math.min(gap, pulses[i].t - pulses[i - 2].t) end
+  check(#pulses < 3 or gap >= 1.1 - 1e-9, "each cannon at most once per 1.1 s", string.format("%.2f", gap))
+  local k, worst = kinds.battle_cannon, 0
+  for _, pl in ipairs(pulses) do
+    local d = pl.fwd
+    local start = { x = pl.p.x + k.spawn * d.x, y = pl.p.y + k.spawn * d.y, z = pl.p.z + k.spawn * d.z }
+    local land = fall_to(start, { x = k.speed * d.x, y = k.speed * d.y, z = k.speed * d.z }, 64, k.drag, k.gravity, k.boost)
+    local m = land and math.sqrt((land.x - 400.5) ^ 2 + (land.z - 0.5) ^ 2) or math.huge
+    worst = math.max(worst, m)
+  end
+  check(#pulses > 0 and worst <= 6, "every shell reaches Y 64 within 6 blocks of 400.5, 0.5", string.format("%.2f", worst))
+
+  local spears = armed({ cfg = function(cfg) cfg.features.attitude = true end }, 300)
+  spears.run(5)
+  ok, text = spears.weapon("rockets", { x = 150, z = 0, y = 64, kind = "battle_cannon" })
+  check(ok == false and text == "no battle_cannon pods on this ship", "a kind the ship lacks is refused", tostring(text))
+  local p = dofile("tests/ships/bomber.lua")
+  p.pods[1].kind = "mortar"
+  local built, e = pcall(require("ap.config").build, p, "both")
+  check(not built and e == "rocket pod 1 kind must be fire_spear, armor_peeler or battle_cannon",
+    "a profile with an unknown pod kind is refused", tostring(e))
 end
 
 print(failures == 0 and "ALL WEAPONS CHECKS PASSED" or (failures .. " WEAPONS CHECK(S) FAILED"))

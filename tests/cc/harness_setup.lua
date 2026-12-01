@@ -212,6 +212,7 @@ local ANSWERS = {
   { "Relay:", "redstone_relay_51" },
   { "Yaw (deg to starboard of the bow):", "0" },
   { "Pitch (deg above the deck):", "0" },
+  { "Kind (spear, peeler or cannon; empty = spear):", "peeler" },
   { "Anchor relay (Eureka anchor; empty = none):", "redstone_relay_52" },
 }
 local asked, unknown = 0, nil
@@ -299,7 +300,7 @@ local function setup_part()
   check(type(p.flares) == "table" and #p.flares == 1 and p.flares[1] == "redstone_relay_50", "one flare relay")
   local pod = p.pods and p.pods[1]
   check(type(p.pods) == "table" and #p.pods == 1 and pod.name == "L" and pod.relay == "redstone_relay_51"
-    and pod.yaw == 0 and pod.pitch == 0, "one rocket pod L")
+    and pod.yaw == 0 and pod.pitch == 0 and pod.kind == "armor_peeler", "one rocket pod L, an Armor Peeler pod")
   check(type(p.anchor) == "table" and p.anchor.relay == "redstone_relay_52", "anchor on redstone_relay_52")
   check(#cfg.bays == 1 and #cfg.flares == 1 and #cfg.pods == 1 and cfg.anchor and cfg.anchor.relay == "redstone_relay_52",
     "config carries the bay, flare, pod and anchor")

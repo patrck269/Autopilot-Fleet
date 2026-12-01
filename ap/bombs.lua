@@ -105,6 +105,9 @@ function M.index(bays, extra)
         or not finite(p.yaw) or not finite(p.pitch) then
         error("rocket pod " .. i .. " needs name, relay, yaw and pitch", 0)
       end
+      if p.kind ~= nil and p.kind ~= "fire_spear" and p.kind ~= "armor_peeler" and p.kind ~= "battle_cannon" then
+        error("rocket pod " .. i .. " kind must be fire_spear, armor_peeler or battle_cannon", 0)
+      end
       claim(p.relay)
     end
     local a = extra.anchor

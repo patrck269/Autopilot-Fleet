@@ -402,6 +402,10 @@ function M.weapons(io, found)
     end)[1]
     pod.yaw = M.ask(io, "Yaw (deg to starboard of the bow): ", number_in(-180, 180))
     pod.pitch = M.ask(io, "Pitch (deg above the deck): ", number_in(-90, 90))
+    pod.kind = M.ask(io, "Kind (spear, peeler or cannon; empty = spear): ", function(a)
+      if a == "" then return "fire_spear" end
+      return require("ap.rockets").KIND_WORDS[a:lower()]
+    end)
     pods[i] = pod
   end
   -- A powered Eureka anchor holds the ship: the relay powers it directly.
@@ -483,7 +487,8 @@ function M.render(p)
   add("  flares = " .. (#p.flares > 0 and names_list(p.flares) or "{}") .. ",")
   add("  pods = {")
   for _, pod in ipairs(p.pods) do
-    add(string.format("    { name = %q, relay = %q, yaw = %.15g, pitch = %.15g },", pod.name, pod.relay, pod.yaw, pod.pitch))
+    add(string.format("    { name = %q, relay = %q, yaw = %.15g, pitch = %.15g, kind = %q },", pod.name, pod.relay,
+      pod.yaw, pod.pitch, pod.kind))
   end
   add("  },")
   if p.anchor then
