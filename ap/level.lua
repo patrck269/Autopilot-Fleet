@@ -57,6 +57,8 @@ function M.new(cfg, saved_scale)
     scale = M.load_scale(c, saved_scale),
     P = 0, R = 0,
     ip = 0, ir = 0, -- integral holding a commanded tilt
+    resid_p = 0, resid_r = 0, -- pitch and roll acceleration the props do not explain (deg/s^2)
+    prev = nil,
   }, M)
 end
 
@@ -64,6 +66,7 @@ end
 function M:reset()
   self.P, self.R = 0, 0
   self.ip, self.ir = 0, 0
+  self.resid_p, self.resid_r, self.prev = 0, 0, nil
 end
 
 -- Forget the learned scales (after a hit: the load may have moved).
@@ -90,30 +93,102 @@ local function learn(self, s, dt, gone)
   end
 end
 
+-- Angular acceleration (deg/s^2: pitch nose up, roll starboard down) that
+-- lift corners turning at rpm (id -> RPM) make: authority b per unit share
+-- of the total lift moved toward the bow (or port).
+local function lift_accel(b, rpm)
+  local F, p, r = 0, 0, 0
+  for id, k in pairs(SIGNS) do
+    local f = util.ssq(rpm[id] or 0)
+    F, p, r = F + f, p + k[1] * f, r + k[2] * f
+  end
+  if F <= 0 then return 0, 0 end
+  return b * p / F, b * r / F
+end
+M.lift_accel = lift_accel
+
 -- L: collective lift RPM; s: telemetry; active: airborne with a confirmed
 -- bow axis (the corners are trimmed apart); gone: set of lift corners that
 -- are dead or gone (damage tolerance, or nil); att: attitude target
 -- { pitch, roll } in degrees (nil = level); learning: the scales may learn
--- (level target, no impact hold). Returns RPM per lift corner.
-function M:mix(L, s, dt, active, gone, att, learning)
+-- (level target, no impact hold); props: RPM each corner's props turn at
+-- now (modelled spin), or nil. Returns RPM per lift corner.
+--
+-- Held by a Eureka helm the hull levels itself and a plain PD on the
+-- attitude error is enough (kp, kd). Without a helm it has no stabilising
+-- torque: it turns only by the corners' lift difference (authority deg/s^2
+-- per unit share), and a corner command reaches the props late (paced
+-- writes, prop spin); the PD let it swing and flip (2026-11-30). Once the
+-- hull is seen tilting away on its own (unstable), the loop steers on where
+-- it will be lead s ahead, from its rate and the acceleration the props
+-- make now plus what they do not explain (resid: an off-centre load, a dead
+-- corner), and asks for a damped second-order return (omega, zeta).
+function M:mix(L, s, dt, active, gone, att, learning, props)
   local c = self.c
   local P, R = 0, 0
   local tp, tr = att and att.pitch or 0, att and att.roll or 0
   if active and L > 0 then
-    if learning then learn(self, s, dt, gone) end
+    local b = c.authority
+    local ap, ar = 0, 0
+    if props then ap, ar = lift_accel(b, props) end
+    local pv = self.prev
+    if pv and dt > 0 then
+      -- What the hull did since the last step beyond what the props made.
+      local k = math.min(1, dt / c.resid_time)
+      local ep = (s.pitch_rate - pv.q) / dt - pv.ap
+      local er = (s.roll_rate - pv.r) / dt - pv.ar
+      self.resid_p = self.resid_p + k * (util.clamp(ep, -200, 200) - self.resid_p)
+      self.resid_r = self.resid_r + k * (util.clamp(er, -200, 200) - self.resid_r)
+    end
+    self.prev = { q = s.pitch_rate, r = s.roll_rate, ap = ap, ar = ar }
+    -- A hull that tilts away from its target faster than unstable_rate
+    -- while already unstable_tilt off is not held by a helm: from then on
+    -- (until reboot) the predictive loop flies it, and the corners are
+    -- written every actuator.fast_interval.
+    local e_p, e_r = s.pitch - tp, s.roll - tr
+    if not self.unstable and ((math.abs(e_p) > c.unstable_tilt and e_p * s.pitch_rate > 0
+        and math.abs(s.pitch_rate) > c.unstable_rate)
+      or (math.abs(e_r) > c.unstable_tilt and e_r * s.roll_rate > 0 and math.abs(s.roll_rate) > c.unstable_rate)) then
+      self.unstable = true
+      self.became_unstable = true
+    end
+    self.fast = self.unstable == true
+    -- The scales learn only while the hull turns under 3 deg/s: a swing (a
+    -- hull without its helm) would teach them the swing.
+    local steady = math.abs(s.pitch_rate) < 3 and math.abs(s.roll_rate) < 3
+    if learning and steady then learn(self, s, dt, gone) end
     -- A commanded tilt is held against the hull's own stability by an
     -- integral; held level, the scales do that job instead.
     if math.abs(tp) > 2 or math.abs(tr) > 2 then
       local ki = c.ki_att or 0
-      self.ip = util.clamp(self.ip + ki * (s.pitch - tp) * dt, -1, 1)
-      self.ir = util.clamp(self.ir + ki * (s.roll - tr) * dt, -1, 1)
+      self.ip = util.clamp(self.ip + ki * e_p * dt, -1, 1)
+      self.ir = util.clamp(self.ir + ki * e_r * dt, -1, 1)
     else
       -- Back near level: let it go gently (a step would jolt the hull).
       self.ip = util.approach(self.ip, 0, 0.2 * dt)
       self.ir = util.approach(self.ir, 0, 0.2 * dt)
     end
-    P = -(c.kp * (s.pitch - tp) + c.kd * s.pitch_rate + self.ip)
-    R = c.kp * (s.roll - tr) + c.kd * s.roll_rate + self.ir
+    if not self.unstable then
+      P = -(c.kp * e_p + c.kd * s.pitch_rate + self.ip)
+      R = c.kp * e_r + c.kd * s.roll_rate + self.ir
+    else
+      local T = c.lead
+      local acc_p, acc_r = ap + self.resid_p, ar + self.resid_r
+      local th = s.pitch + s.pitch_rate * T + 0.5 * acc_p * T * T
+      local q = s.pitch_rate + acc_p * T
+      local ph = s.roll + s.roll_rate * T + 0.5 * acc_r * T * T
+      local r = s.roll_rate + acc_r * T
+      local w2, wd = c.omega * c.omega, 2 * c.zeta * c.omega
+      -- Wanted accelerations, less what the props do not explain (a load
+      -- the helm used to hold is cancelled at once, not left as a tilt for
+      -- the slow scales); a corner's factor 1 + P moves 2 P of the share.
+      local want_p = -w2 * (th - tp) - wd * q - c.resid_cancel * self.resid_p
+      local want_r = -w2 * (ph - tr) - wd * r - c.resid_cancel * self.resid_r
+      P = util.clamp(want_p / (2 * b) - self.ip, -c.max_spread, c.max_spread)
+      R = util.clamp(-want_r / (2 * b) + self.ir, -c.max_spread, c.max_spread)
+    end
+  else
+    self.prev = nil
   end
   self.P, self.R = P, R
   local out_ids = {}

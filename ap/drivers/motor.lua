@@ -1,8 +1,9 @@
 -- Driver for Create Crafts & Additions electric motors (one RPM per motor,
 -- setSpeed/getSpeed). Pacing rules of service():
 --   * RPM clamped to the motor cap and rounded to an integer
---   * each motor is written at most every min_interval[group] seconds, and
---     changes smaller than deadband[group] are skipped
+--   * each motor is written at most every min_interval[group] seconds
+--     (fast_interval[group] while self.fast[group] is set: the levelling
+--     asks for it), and changes smaller than deadband[group] are skipped
 --   * each group (lift corners, RCS corners, pushers) is written as one
 --     batch: the motors turning down go first, then the ones turning up, each
 --     on consecutive ticks, so the hull never runs on a stray corner or a
@@ -16,6 +17,12 @@ local M = setmetatable({}, { __index = base })
 M.__index = M
 M.GETTER = "getSpeed"
 
+-- Seconds between writes to one motor of group.
+local function interval(self, group)
+  local fast = self.fast and self.fast[group] and self.cfg.fast_interval and self.cfg.fast_interval[group]
+  return fast or self.cfg.min_interval[group]
+end
+
 -- Next value to write for channel c, or nil.
 -- in_batch: candidate for a coordinated batch, so ignore deadband and check
 -- the whole batch's interval eligibility in group_due before starting it.
@@ -27,7 +34,7 @@ function M:next_value(c, now, in_batch)
   if self.locked then return nil end
   local want = c.desired
   if have == want then return nil end
-  if not in_batch and now - c.last_write + 1e-6 < self.cfg.min_interval[c.group] then return nil end
+  if not in_batch and now - c.last_write + 1e-6 < interval(self, c.group) then return nil end
   if have == nil then
     -- Unknown motor state (getSpeed failed): write the target as is.
     return want
@@ -66,8 +73,13 @@ local function write(self, c, v, now)
 end
 
 -- The writes for group name to make now, or nil: { id =, v = } for the
--- motors turning down (or, if none, the ones turning up). Every member must
--- be ready before any is written, preserving both cadence and paired motion.
+-- motors turning down (or, if none, the ones turning up). On the fast lift
+-- cadence (no helm) the lift takes both in one batch, down first: the
+-- levelling moves one end up and the other down, and with the up corners
+-- left for a later batch they waited as long as any corner kept turning
+-- down (in the model a helm-less hull's bow corners sat unwritten for 8 s
+-- and it swung over). Every member must be
+-- ready before any is written, preserving both cadence and paired motion.
 function M:group_due(name, now)
   local due = false
   local down, up = {}, {}
@@ -82,12 +94,15 @@ function M:group_due(name, now)
   end
   if not due then return nil end
   local list = #down > 0 and down or up
+  if name == "lift" and #down > 0 and self.fast and self.fast.lift then
+    for _, w in ipairs(up) do list[#list + 1] = w end
+  end
   if #list == 0 then return nil end
   for i, w in ipairs(list) do
     local c = self.ch[w.id]
     -- Each peripheral write occupies at least one server tick. Check each
     -- member's earliest write slot, not all members against the first slot.
-    if now + (i - 1) * 0.05 - c.last_write + 1e-6 < self.cfg.min_interval[name] then return nil end
+    if now + (i - 1) * 0.05 - c.last_write + 1e-6 < interval(self, name) then return nil end
   end
   return list
 end
@@ -119,7 +134,7 @@ function M:service(now)
     local w = self.batch[1]
     local c = self.ch[w.id]
     if c.dev and c.desired ~= nil and c.applied ~= w.v then
-      if now - c.last_write + 1e-6 < self.cfg.min_interval[c.group] then return nil end
+      if now - c.last_write + 1e-6 < interval(self, c.group) then return nil end
       table.remove(self.batch, 1)
       return write(self, c, w.v, now)
     end
@@ -129,11 +144,16 @@ function M:service(now)
   -- Otherwise the lift, then the largest weighted need. A lift trim (no
   -- corner moving by lift_priority RPM) waits its turn like the others:
   -- holding altitude closed-loop trims the lift often, and fine trims
-  -- jumping the queue would starve the pushers.
-  local best, best_need = nil, -1
+  -- jumping the queue would starve the pushers. Nor may a lift step: a
+  -- group kept waiting starve s goes first (the levelling writes the
+  -- corners every 0.5 s, and without this the pushers waited, a 35 m/s
+  -- stop took 17 s).
+  self.due_since = self.due_since or {}
+  local best, best_need, best_name = nil, -1, nil
   for _, name in ipairs({ "lift", "rcs", "thrust" }) do
     local list = self:group_due(name, now)
     if list then
+      self.due_since[name] = self.due_since[name] or now
       local need, step = 0, 0
       for _, w in ipairs(list) do
         local c = self.ch[w.id]
@@ -141,10 +161,14 @@ function M:service(now)
         step = math.max(step, math.abs(w.v - (c.applied or 0)))
       end
       if name == "lift" and step >= self.cfg.lift_priority then need = need + 1000 end
-      if need > best_need then best, best_need = list, need end
+      if name ~= "lift" and now - self.due_since[name] >= self.cfg.starve then need = need + 2000 end
+      if need > best_need then best, best_need, best_name = list, need, name end
+    else
+      self.due_since[name] = nil
     end
   end
   if not best then return nil end
+  self.due_since[best_name] = nil
   self.batch = {}
   for i = 2, #best do self.batch[#self.batch + 1] = best[i] end
   local first = best[1]

@@ -9,6 +9,12 @@ return {
 
   actuator = {
     slew = { thrust = 900, lift = 300, rcs = 7500 }, -- largest RPM change per write
+    -- The lift corners are written every 0.5 s once the hull is found not
+    -- to level itself (no Eureka helm, ap/level.lua): then they alone hold
+    -- it, and a second's wait let it swing and flip (2026-11-30). A write
+    -- adds up to 10 to the downstream bearings' flicker score, which loses
+    -- 10 in 0.5 s, so it never builds up.
+    fast_interval = { lift = 0.5 },
   },
 
   altitude = {
@@ -16,13 +22,25 @@ return {
     reverse_lift = false, -- the lift props are pullers: never written below 0
   },
 
-  -- Four-corner levelling: the lift corners are spread apart to hold the
-  -- attitude target. Gains are fractions of the collective lift RPM per
-  -- degree (kp) and per deg/s (kd); ki is how fast (per degree-second) each
-  -- corner's own scale learns an off-centre load, within scale_min..scale_max.
-  -- ki_att: integral (per degree-second) that holds a commanded tilt against
-  -- the hull's own stability (the scales do not learn while tilted).
-  level = { kp = 0.0087, kd = 0.0052, ki = 0.0017, scale_min = 0.5, scale_max = 1.5, ki_att = 0.004 },
+  -- Four-corner levelling (ap/level.lua): the lift corners are spread apart
+  -- to hold the attitude target. Held by a helm: fractions of the
+  -- collective lift RPM per degree (kp) and per deg/s (kd). Once the hull
+  -- tilts away from the target on its own (more than unstable_tilt deg and
+  -- faster than unstable_rate deg/s: no helm), the predictive loop instead:
+  -- authority is deg/s^2 of pitch or roll per unit share of the total lift
+  -- moved to one end or side (in game, with the helm just removed, about
+  -- 50); it steers on where the hull will be lead s ahead and asks for a
+  -- return at omega rad/s with damping zeta; resid_time: s over which the
+  -- acceleration the props do not explain is averaged; max_spread: largest
+  -- corner factor away from 1. In the model it holds a helm-less hull for a
+  -- true authority from 25 to 125. ki is how fast (per degree-second) each
+  -- corner's own scale learns an off-centre load, within
+  -- scale_min..scale_max. ki_att: integral (per degree-second) that holds a
+  -- commanded tilt against the hull's own stability (the scales do not
+  -- learn while tilted).
+  level = { kp = 0.0087, kd = 0.0052, unstable_tilt = 2, unstable_rate = 2,
+    authority = 50, omega = 0.8, zeta = 0.8, lead = 0.5, resid_time = 1.0, resid_cancel = 0.5, max_spread = 0.45,
+    ki = 0.0017, scale_min = 0.5, scale_max = 1.5, ki_att = 0.004 },
 
   speed = {
     ramp_time = 14,       -- reference reaches the new target in this many s (requirement: within 15 s)

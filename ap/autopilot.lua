@@ -36,6 +36,9 @@ M.FLYING = { HOVER = true, CRUISE = true, NAV = true }
 local RCS = { "bow_port", "bow_stbd", "stern_port", "stern_stbd" }
 -- The reply to a flying command while a Eureka anchor holds the ship.
 local ANCHORED = "anchored: type 'anchor off' first"
+-- Tilt (deg) off the attitude target past which the hull is upset: nothing
+-- is learned from it.
+local UPSET_TILT = 10
 -- Held tilt: acceleration (m/s^2) the pushers' or the RCS's props may lag
 -- what the tilt asks of them before the attitude target waits for them.
 local ALLOC_LAG = 0.1
@@ -487,7 +490,7 @@ function M:put_lift(out, L, s, dt)
   -- hit is being recovered from.
   local learning = math.abs(self.att.pitch) <= 2 and math.abs(self.att.roll) <= 2
     and not (self.cfg.damage.reallocate and self.damage.impact_until)
-  for id, rpm in pairs(self.level:mix(L, s, dt, active, self.gone, self.att, learning)) do out[id] = rpm end
+  for id, rpm in pairs(self.level:mix(L, s, dt, active, self.gone, self.att, learning, self.lift_props)) do out[id] = rpm end
 end
 
 -- Held tilt: the level-frame push the models miss (thrust strength, lift
@@ -802,6 +805,12 @@ function M:step(s, now, dt, bank)
   end
   self.gone = gone
   self.lift_now = bank:effective("lift")
+  if self.level then
+    -- Each corner's modelled prop spin: the levelling predicts with it.
+    local pr = self.lift_props or {}
+    for _, id in ipairs(self.lay.groups.lift) do pr[id] = dead[id] and 0 or bank:prop(id, now) end
+    self.lift_props = pr
+  end
 
   if self.mode == "KILL" then
     return self:safe_out(s)
@@ -853,10 +862,15 @@ function M:step(s, now, dt, bank)
   -- Recovering from a hit or descending on too little lift (damage
   -- tolerance), nothing the hull does now says anything about the models.
   local damaged = realloc and (self.damage.impact_until ~= nil or self.sinking or self.spin_stop)
+  -- Upset: tilted far off the attitude target. Without its helm the bomber
+  -- swung and flipped, and the windows of the swing taught the turning
+  -- strength a thirtieth of its value, which was saved (2026-11-30). (Not
+  -- the impact detector's hold: detection alone changes nothing flown.)
+  local upset = math.abs(s.pitch - self.att.pitch) > UPSET_TILT or math.abs(s.roll - self.att.roll) > UPSET_TILT
   -- Held tilted (features.attitude), the props push along tilted axes: the
   -- learners' level-frame models do not hold.
   local held_tilt = self:tilted()
-  if (self.frozen_for or 0) > 0 or bank:overstressed(now) or damaged or held_tilt then
+  if (self.frozen_for or 0) > 0 or bank:overstressed(now) or damaged or upset or held_tilt then
     self.alt.win, self.spd.win, self.hdg.win, self.motion.win, self.station.win = nil, nil, nil, nil, nil
   else
     if lost.lift then
@@ -1111,6 +1125,14 @@ function M:step(s, now, dt, bank)
     self.alloc_lag = 0
   end
   self:put_lift(out, L, s, dt)
+  if self.level then
+    bank.fast = bank.fast or {}
+    bank.fast.lift = self.level.fast
+    if self.level.became_unstable then
+      self.level.became_unstable = nil
+      self:log("HULL NOT SELF-LEVELLING (NO HELM?): LEVELLING TAKES OVER")
+    end
+  end
   self:put_thrust(out, T)
   for _, id in ipairs(self.lay.groups.thrust) do
     if gone[id] then out[id] = 0 end

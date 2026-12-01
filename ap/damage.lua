@@ -190,6 +190,21 @@ function M:lift_corner(s, now, ap, bank)
       low = e_r > 0 and "stbd" or "port"   -- starboard down: that side is low
     end
   end
+  -- Without a helm (the levelling found the hull not self-levelling) a
+  -- swing, or a load the helm used to hold, tilts the hull toward a corner
+  -- too: there the corner must also be failing to push, the hull
+  -- accelerating toward it beyond what the props explain (the levelling's
+  -- resid) by over 0.2 authority. A dead corner makes 0.5 authority (a
+  -- quarter of the lift gone, toward both its end and its side; an end or
+  -- side of two corners the same along one axis). In game the swings
+  -- marked working corners dead.
+  local lv = ap.level
+  if low and lv and lv.unstable then
+    local k = M.CORNER[low] or ({ bow = { sb = 1, sp = 0 }, stern = { sb = -1, sp = 0 },
+      port = { sb = 0, sp = 1 }, stbd = { sb = 0, sp = -1 } })[low]
+    local toward = -(k.sb * lv.resid_p + k.sp * lv.resid_r)
+    if toward < 0.2 * lv.c.authority then low = nil end
+  end
   if not low then
     self.low = nil
     return

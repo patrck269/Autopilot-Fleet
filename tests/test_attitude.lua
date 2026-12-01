@@ -287,5 +287,76 @@ do
   check(err <= HDG_CRUISE, "heading settles within " .. HDG_CRUISE, string.format("%.2f", err))
 end
 
+-- Without its Eureka helm the hull has no torque of its own back to level
+-- (spring and damping 0): only the corners' lift difference turns it.
+local function no_helm(opts, gain)
+  opts.pitch_spring, opts.pitch_damp, opts.roll_spring, opts.roll_damp = 0, 0, 0, 0
+  opts.level_gain = gain or 50
+  opts.tilt_physics = false
+  return opts
+end
+local function worst_tilt(sim, seconds)
+  local worst = 0
+  sim.run(seconds, function(_, s) worst = math.max(worst, math.abs(s.pitch), math.abs(s.roll)) end)
+  return worst
+end
+local function events_with(sim, text)
+  local n = 0
+  for _, e in ipairs(sim.ap.events) do
+    if e:find(text, 1, true) then n = n + 1 end
+  end
+  return n
+end
+
+print("C1. Helm removed in a hover: the levelling takes over")
+do
+  -- In game (2026-11-30) the bomber hovered with its helm holding a load the
+  -- lift did not; with the helm gone it seesawed bow to stern, wider each
+  -- time, and flipped.
+  local sim = hover({ pitch_spring = 15, pitch_damp = 6, roll_spring = 15, roll_damp = 6, level_gain = 50,
+    pitch_load = 10, roll_load = 5, tilt_physics = false }, 200)
+  sim.run(60)
+  sim.p.pitch_spring, sim.p.pitch_damp, sim.p.roll_spring, sim.p.roll_damp = 0, 0, 0, 0
+  local worst = worst_tilt(sim, 30)
+  check(worst <= 10, "tilt within 10 deg after the helm goes", string.format("%.2f", worst))
+  worst = worst_tilt(sim, 90)
+  check(worst <= 2, "within 2 deg from 30 s on", string.format("%.2f", worst))
+  check(events_with(sim, "LEVELLING TAKES OVER") == 1, "logged once", table.concat(sim.ap.events, " / "))
+  check(#sim.ap.damage:dead_list() == 0, "no lift corner marked dead", table.concat(sim.ap.damage:dead_list(), ","))
+end
+
+print("C2. No helm from the start, the lift's strength 0.7x to 2x the configured")
+do
+  for _, g in ipairs({ 35, 50, 100 }) do
+    local sim = hover(no_helm({ pitch_load = -3, roll_load = 1.5, gust = 0.05 }, g), 200)
+    local worst = worst_tilt(sim, 180)
+    check(worst <= 8, "strength " .. g .. ": tilt within 8 deg for 3 min", string.format("%.2f", worst))
+    check(#sim.ap.damage:dead_list() == 0, "strength " .. g .. ": no lift corner marked dead",
+      table.concat(sim.ap.damage:dead_list(), ","))
+  end
+end
+
+print("C3. No helm, scales saved from a swing")
+do
+  -- The bomber's save after the flip: bow corners low, stern high.
+  local sim = hover(no_helm({ saved = { k = K900, bow = BOW_X, lift_scale = {
+    lift_bow_port = 0.913, lift_bow_stbd = 0.898, lift_stern_port = 1.089, lift_stern_stbd = 1.083 } } }), 200)
+  local worst = worst_tilt(sim, 30)
+  check(worst <= 15, "tilt within 15 deg", string.format("%.2f", worst))
+  worst = worst_tilt(sim, 60)
+  check(worst <= 2, "within 2 deg from 30 s on", string.format("%.2f", worst))
+  check(#sim.ap.damage:dead_list() == 0, "no lift corner marked dead", table.concat(sim.ap.damage:dead_list(), ","))
+end
+
+print("C4. No helm, a corner really dead: still found")
+do
+  local sim = hover(no_helm({ expect_damage = true }), 200)
+  sim.run(30)
+  sim.w.dead.lift_stern_port = true
+  sim.run(10)
+  local dead = table.concat(sim.ap.damage:dead_list(), ",")
+  check(dead == "lift_stern_port", "DEAD lift_stern_port, and only it", dead)
+end
+
 print(failures == 0 and "ALL ATTITUDE CHECKS PASSED" or (failures .. " ATTITUDE CHECK(S) FAILED"))
 os.exit(failures == 0 and 0 or 1)

@@ -160,7 +160,7 @@ do
   -- drag) would pitch the nose about 10 deg down; cruise drag alone about 2.
   local sim = plant.new({ hover_rpm_sea = 900, y = 200, lift = 900, dip = 0.8,
     saved = { k = 10 / (plant.rho(62) * 900 * 900), bow = { x = 1, y = 0, z = 0 } },
-    cfg = function(cfg) cfg.level.kp, cfg.level.kd, cfg.level.ki = 0, 0, 0 end })
+    cfg = function(cfg) cfg.level.kp, cfg.level.kd, cfg.level.ki, cfg.level.unstable_tilt = 0, 0, 0, math.huge end })
   sim.cmd("alt", 200)
   sim.cmd("spd", 30)
   sim.cmd("mode", "CRUISE")

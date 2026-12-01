@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.4 — Flying without a Eureka helm
+
+- With its helm removed the bomber hovered, then seesawed bow to stern, wider each time, and flipped; flown again it flipped at once, and it alarmed `DEAD <lift corner>: NO FORCE` for working corners. The levelling's PD loop relied on the helm's own pull back to level, with the corners written once a second. When the hull now tilts away from its target on its own (over 2° and 2°/s), the log shows `HULL NOT SELF-LEVELLING (NO HELM?): LEVELLING TAKES OVER` and a predictive loop flies the corners until restart (`level.authority`, `omega`, `zeta`, `lead`, `resid_time`, `resid_cancel`, `max_spread`, `unstable_tilt`, `unstable_rate`), the lift written every 0.5 s (`actuator.fast_interval`) with corners turning up and down in one batch. With a helm nothing changes.
+- On a hull without a helm a lift corner is marked dead only if the hull also accelerates toward it beyond what the props explain (over 0.2 `level.authority`).
+- Nothing is learned while the hull is tilted more than 10° off its target, and the lift scales learn only while it turns under 3°/s: the swing had taught the bomber a thirtieth of its turning strength and skewed its lift scales, and saved both.
+- Actuator pacing: a group kept waiting `actuator.starve` (0.3 s) is written before the lift.
+- Tests: `tests/test_attitude.lua` C1–C4 (helm removed in a hover, helm-less at 0.7–2 times the lift strength, the saved swing scales, a corner that really dies).
+
 ## 4.3 — Armor Peeler pods and battle cannon batteries
 
 - Pods have a `kind`: `fire_spear` (the default, as before), `armor_peeler` (a Warium rocket pod with Armor Peeler rockets) or `battle_cannon` (a battle cannon breech with one barrel, firing AP). Each kind has its own flight law, read from Warium 1.3.5's code (`rockets.kinds`): the peelers fly like the Fire Spear but detonate after 60 ticks instead of 70; the cannon's shell leaves at 8.2 blocks/tick with no boost and reloads in 20 ticks. Pods group by yaw, pitch and kind; `rockets [spear|peeler|cannon] X Z Y [radius] [count]` picks a kind or the group needing the least tilt among all, each pod refires at its kind's rate, and `rocket trim <f> [kind]` trims one kind or all. BOMB shows `RKT`, `PLR` or `GUN`. The setup wizard asks each pod's kind.

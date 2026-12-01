@@ -49,7 +49,8 @@ return {
     min_interval = { lift = 1.0, thrust = 1.0, rcs = 1.0 }, -- seconds between writes to one actuator
     deadband = { lift = 10, thrust = 15, rcs = 100 },       -- smallest RPM change worth a write
     lift_fine = 5,        -- lift deadband while station keeping (10 cycled altitude 0.5 blocks live)
-    lift_priority = 20,   -- a lift step this big (RPM) is written before rear thrust and RCS
+    lift_priority = 20,   -- a lift step this big (RPM) is written before rear thrust and RCS ...
+    starve = 0.3,         -- ... unless they have waited this many s
     weight = { lift = 3, thrust = 2, rcs = 1.5 },            -- which group gets the next write
     rcs_min_rpm = 100,    -- smaller RCS commands are sent as 0 (finer pulses for a strong RCS)
   },
